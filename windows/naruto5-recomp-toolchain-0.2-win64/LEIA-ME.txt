@@ -1,0 +1,80 @@
+Naruto Shippuden: Ultimate Ninja 5 - Recomp nativo 0.2 (Windows x64)
+==============================================================
+
+REQUISITOS
+- Windows 10/11 x64
+- Driver Vulkan da GPU (AMD, NVIDIA ou Intel)
+- Uma ISO legal do jogo (PAL SLES-556.05). A ISO NAO acompanha o pacote.
+
+INSTALAR
+1. Extraia o ZIP em uma pasta (nao precisa de admin).
+2. Clique com o botao direito em instalar.bat > Executar como administrador
+   (ou apenas duplo clique).
+3. Escolha a ISO e a pasta de instalacao.
+4. Marque o patch NTSC/60 Hz se usar a versao PAL.
+5. Clique em Instalar. A primeira compilacao leva alguns minutos.
+
+O instalador NAO baixa nada: Zig, Python, SDL2, wgpu-native, eerecomp e
+vurecomp ja estao em toolchain/.
+
+JOGAR
+- Use o atalho criado ou jogar.bat na pasta de instalacao.
+- Na primeira vez que uma cena 3D nova aparecer, o VU1 pode ser gravado e
+  compilado ao sair; a proxima visita usa o codigo compilado.
+
+OBSERVACOES
+- O memory card em branco e criado em games\naruto\memcard.ps2.
+- Nenhum save, textura, audio, FMV ou codigo do jogo acompanha o pacote.
+- O build e feito na sua maquina a partir da sua ISO.
+
+
+RENDERIZADOR (GSdx x WebGPU)
+- O padrao e GSdx, o renderizador por hardware do PCSX2 (rapido). O runner
+  ja acompanha este pacote em toolchain\gsdx\ (pcsx2-gsrunner.exe + DLLs +
+  resources\, GPL-3.0). Requer um driver Vulkan funcionando.
+- No jogo: Recomp Settings > Renderer = GSdx (padrao) ou WebGPU; a troca vale
+  no proximo inicio. Pela linha de comando: set PS2_GS_BACKEND=software
+- API (opcao unica do GSdx): Auto/D3D12/D3D11/Vulkan. Auto usa D3D12 no
+  Windows e Vulkan no Linux; D3D12/D3D11 so no Windows. O runner 0ccef7d e'
+  o recomendado (o 8f1 era mais lento nos nossos testes); o PCSX2 2.x tem
+  D3D11/D3D12/OpenGL/Vulkan (sem D3D9/10).
+- A antiga opcao "Graphic API" foi removida; a opcao "API" controla o GSdx e
+  a apresentacao (Auto/D3D12/D3D11/Vulkan). D3D12/D3D11 usam DirectX do GSdx
+  com apresentacao DirectX 12; Vulkan usa Vulkan nos dois. Se aparecer
+  artefato nos textos 2D com D3D12, escolha API = Vulkan. O runner GSdx e a
+  apresentacao DX12 usam o dxcompiler.dll incluido no pacote.
+- Acima de 1080p o GSdx renderiza no maximo 3x e a apresentacao escala para
+  1440p/4K; a janela fica limitada a area util do desktop, o que corrige a
+  tela bugada. Para 4K real use tela cheia (F11).
+- FPS: o menu FPS e' a taxa apresentada. Com Retime Off o padrao e' 30; o
+  MSI Afterburner le 30. O retime de 60 fps usa FPS 60; 120 para monitor de
+  alta taxa. O titulo mostra FPS Logica e FPS Render.
+- Menu no pause do Master Mode: o runtime usa o estado de menu do jogo
+  (0x617CE8, bit 0x800); a dica "OPCOES" e o RECOMP SETTINGS so' aparecem com
+  o pause aberto, nunca no mundo ou na cutscene de abertura.
+- O instalador roda a exploracao/teste de boot sem wgpu (PS2_GS=off) e com
+  timeout; fechar a janela mata o processo filho. Isso corrige o setup que
+  parecia travado e o processo esquecido que deixava o jogo lento.
+- ISO extraida: `iso_path.txt` (ou `--disc`) pode apontar para a pasta com
+  DATA\, PRG\ e MODULES\ em vez do arquivo .iso.
+- MTVU Off e' o padrao. No Windows, MTVU On deixa o thread VU ocioso enquanto
+  o EE espera o handoff e derruba cenas 3D para ~30 fps; com Off o jogo
+  mantem 60 fps. No Linux nao ha essa regressao; Off e' o padrao nos dois.
+- PS2_PERF/PS2_VU_STATS adicionam overhead e ficaram desligados no
+  jogar.bat; ligue so para diagnostico.
+- Sem o runner ou sem Vulkan, o jogo cai automaticamente no WebGPU interno
+  (bem mais lento). Confira [gsdx] backend ready em games\naruto\last_run.log.
+- Guia completo (conferir, recompilar ou resolver problemas):
+  docs\GSdx-Windows.md
+
+
+DESEMPENHO
+- A primeira visita a uma cena 3D nova pode gravar VU1 e ficar lenta. Feche o
+  jogo, aguarde a mensagem "Otimizando VU1..." e abra de novo.
+- Se quiser forcar: otimizar_vu.bat (pode passar um save state como argumento).
+- A opcao API controla o GSdx e a apresentacao (Auto/D3D12/D3D11/Vulkan).
+  DirectX continua disponivel. Se aparecer artefato nos contornos de textos
+  2D com D3D12, escolha API = Vulkan. Acima de 1080p o render fica em 3x.
+- Desative overlays externos (MangoHud/RTSS/Afterburner) para medir. Eles
+  podem derrubar o desempenho no Windows.
+- Rode diagnostico.bat e envie games\naruto\diagnostico.log e launcher.log.

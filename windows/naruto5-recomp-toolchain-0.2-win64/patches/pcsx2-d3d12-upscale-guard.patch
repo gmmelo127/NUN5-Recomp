@@ -1,0 +1,109 @@
+diff --git a/pcsx2/GS/Renderers/DX12/GSTexture12.cpp b/pcsx2/GS/Renderers/DX12/GSTexture12.cpp
+--- a/pcsx2/GS/Renderers/DX12/GSTexture12.cpp
++++ b/pcsx2/GS/Renderers/DX12/GSTexture12.cpp
+@@ -583,6 +583,16 @@
+ 	if (layer >= m_mipmap_levels)
+ 		return false;
+ 
++	// Invalid dirty rects from a bad GS state transition make D3D12
++	// CopyTextureRegion read past the staging/source box and can remove the
++	// device (which looks like a freeze plus corrupted output). Mirror the
++	// Vulkan renderer's guard: keep every upload inside m_size.
++	if (r.rempty() || r.x < 0 || r.y < 0 || r.z > m_size.x || r.w > m_size.y)
++	{
++		GL_CACHE("GSTexture12: invalid update rect (%d,%d)-(%d,%d) size %dx%d", r.x, r.y, r.z, r.w, m_size.x, m_size.y);
++		return false;
++	}
++
+ 	g_perfmon.Put(GSPerfMon::TextureUploads, 1);
+ 
+ 	// Footprint and box must be block aligned for compressed textures.
+@@ -672,7 +682,16 @@
+ 		return false;
+ 
+ 	// map for writing
+-	m_map_area = r ? *r : GetRect();	m_map_level = layer;
++	m_map_area = r ? *r : GetRect();
++	if (m_map_area.rempty() || m_map_area.x < 0 || m_map_area.y < 0 ||
++		m_map_area.z > m_size.x || m_map_area.w > m_size.y)
++	{
++		GL_CACHE("GSTexture12: invalid map rect (%d,%d)-(%d,%d) size %dx%d", m_map_area.x, m_map_area.y,
++			m_map_area.z, m_map_area.w, m_size.x, m_size.y);
++		m_map_area = GSVector4i::zero();
++		return false;
++	}
++	m_map_level = layer;
+ 	m.pitch = Common::AlignUpPow2(CalcUploadPitch(m_map_area.width()), D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
+ 
+ 	// see note in Update() for the reason why.
+@@ -696,7 +715,14 @@
+ void GSTexture12::Unmap()
+ {
+ 	// this can't handle blocks/compressed formats at the moment.
+-	pxAssert(m_map_level < m_mipmap_levels && !IsCompressedFormat());	g_perfmon.Put(GSPerfMon::TextureUploads, 1);
++	pxAssert(m_map_level < m_mipmap_levels && !IsCompressedFormat());
++	if (m_map_area.rempty() || m_map_area.x < 0 || m_map_area.y < 0 ||
++		m_map_area.z > m_size.x || m_map_area.w > m_size.y)
++	{
++		m_map_area = GSVector4i::zero();
++		return;
++	}
++	g_perfmon.Put(GSPerfMon::TextureUploads, 1);
+ 
+ 	const u32 width = m_map_area.width();
+ 	const u32 height = m_map_area.height();
+@@ -1212,6 +1238,18 @@
+ {
+ 	GSTexture12* const tex12 = static_cast<GSTexture12*>(stex);
+ 
++	// A stale/oversized snapshot rect (window or aspect change) must not read
++	// past the readback buffer or the source texture; D3D12 would remove the
++	// device instead of returning an error.
++	if (drc.rempty() || drc.x < 0 || drc.y < 0 || drc.z > static_cast<int>(m_width) ||
++		drc.w > static_cast<int>(m_height) || src.rempty() || src.x < 0 || src.y < 0 ||
++		src.z > tex12->GetWidth() || src.w > tex12->GetHeight())
++	{
++		GL_CACHE("GSDownloadTexture12: invalid copy rect (%d,%d)-(%d,%d) src (%d,%d)-(%d,%d)",
++			drc.x, drc.y, drc.z, drc.w, src.x, src.y, src.z, src.w);
++		return;
++	}
++
+ 	pxAssert(tex12->GetFormat() == m_format);
+ 	pxAssert(drc.width() == src.width() && drc.height() == src.height());
+ 	pxAssert(src.z <= tex12->GetWidth() && src.w <= tex12->GetHeight());
+diff --git a/pcsx2/GS/Renderers/Vulkan/GSTextureVK.cpp b/pcsx2/GS/Renderers/Vulkan/GSTextureVK.cpp
+--- a/pcsx2/GS/Renderers/Vulkan/GSTextureVK.cpp
++++ b/pcsx2/GS/Renderers/Vulkan/GSTextureVK.cpp
+@@ -576,6 +576,13 @@
+ {
+ 	// this can't handle blocks/compressed formats at the moment.
+ 	pxAssert(m_map_level < m_mipmap_levels && !IsCompressedFormat());
++
++	if (m_map_area.rempty() || m_map_area.x < 0 || m_map_area.y < 0 ||
++		m_map_area.z > m_size.x || m_map_area.w > m_size.y)
++	{
++		m_map_area = GSVector4i::zero();
++		return;
++	}
+ 	g_perfmon.Put(GSPerfMon::TextureUploads, 1);
+ 
+ 	const u32 width = m_map_area.width();
+@@ -894,6 +901,18 @@
+ {
+ 	GSTextureVK* const vkTex = static_cast<GSTextureVK*>(stex);
+ 
++	// A stale/oversized snapshot rect (window or aspect change) must not read
++	// past the readback buffer or the source texture; a bad vkCmdCopyImageToBuffer
++	// aborts the driver.
++	if (drc.rempty() || drc.x < 0 || drc.y < 0 || drc.z > static_cast<int>(m_width) ||
++		drc.w > static_cast<int>(m_height) || src.rempty() || src.x < 0 || src.y < 0 ||
++		src.z > vkTex->GetWidth() || src.w > vkTex->GetHeight())
++	{
++		GL_CACHE("GSDownloadTextureVK: invalid copy rect (%d,%d)-(%d,%d) src (%d,%d)-(%d,%d)",
++			drc.x, drc.y, drc.z, drc.w, src.x, src.y, src.z, src.w);
++		return;
++	}
++
+ 	pxAssert(vkTex->GetFormat() == m_format);
+ 	pxAssert(drc.width() == src.width() && drc.height() == src.height());
+ 	pxAssert(src.z <= vkTex->GetWidth() && src.w <= vkTex->GetHeight());

@@ -1,0 +1,17 @@
+--- a/pcsx2-gsrunner/Main.cpp
++++ b/pcsx2-gsrunner/Main.cpp
+@@ -633,9 +633,12 @@
+ 				if (StringUtil::Strcasecmp(rname, "Auto") == 0)
+ 					type = GSRendererType::Auto;
+ #ifdef _WIN32
+-				else if (StringUtil::Strcasecmp(rname, "dx11") == 0)
++				// The recomp's GSdx IPC sends "d3d11"/"d3d12"; accept both spellings.
++				else if (StringUtil::Strcasecmp(rname, "dx11") == 0 ||
++						 StringUtil::Strcasecmp(rname, "d3d11") == 0)
+ 					type = GSRendererType::DX11;
+-				else if (StringUtil::Strcasecmp(rname, "dx12") == 0)
++				else if (StringUtil::Strcasecmp(rname, "dx12") == 0 ||
++						 StringUtil::Strcasecmp(rname, "d3d12") == 0)
+ 					type = GSRendererType::DX12;
+ #endif
+ #ifdef ENABLE_OPENGL
