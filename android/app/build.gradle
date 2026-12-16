@@ -1,0 +1,76 @@
+apply plugin: 'com.android.application'
+
+// The recompiler output and the dependencies stay outside this folder so the
+// public repository never carries game code or Android binaries.
+def env = System.getenv()
+def ps2Root = file('../..').absolutePath
+def gameGenerated = project.findProperty('PS2_GENERATED')
+        ?: (env.PS2_GENERATED ?: "${ps2Root}/generated/naruto")
+def wgpuDir = project.findProperty('PS2_WGPU_DIR')
+        ?: (env.PS2_WGPU_DIR ?: "${ps2Root}/android/third_party/wgpu-native")
+def sdl2Dir = project.findProperty('SDL2_DIR')
+        ?: (env.PS2_SDL2_DIR ?: "${ps2Root}/android/third_party/SDL2-2.30.11")
+
+android {
+    namespace "com.nun5.recomp"
+    compileSdk 35
+    ndkVersion "27.2.12479018"
+
+    defaultConfig {
+        applicationId "com.nun5.recomp"
+        minSdk 29
+        targetSdk 35
+        versionCode 1
+        versionName "0.2"
+        externalNativeBuild {
+            cmake {
+                arguments "-DPS2_GENERATED=${gameGenerated}",
+                        "-DPS2_WGPU_DIR=${wgpuDir}",
+                        "-DSDL2_DIR=${sdl2Dir}",
+                        "-DANDROID_STL=c++_static",
+                        "-DPS2_NO_NATIVE=ON"
+                abiFilters 'arm64-v8a'
+            }
+        }
+        ndk {
+            abiFilters 'arm64-v8a'
+        }
+    }
+
+    buildTypes {
+        release {
+            // Local testing only: signed with the debug key (no distribution).
+            minifyEnabled false
+            debuggable true
+            signingConfig signingConfigs.debug
+            proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
+        }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path 'jni/CMakeLists.txt'
+            version '3.22.1'
+        }
+    }
+
+    sourceSets.main {
+        jniLibs.srcDir 'src/main/jniLibs'
+    }
+
+    packagingOptions {
+        jniLibs {
+            // Keep the .so files available as plain files; SDL dlopen()s
+            // libmain.so from nativeLibraryDir.
+            useLegacyPackaging true
+        }
+    }
+
+    lint {
+        abortOnError false
+    }
+}
+
+dependencies {
+    implementation fileTree(include: ['*.jar'], dir: 'libs')
+}

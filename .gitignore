@@ -1,16 +1,34 @@
-# vao apenas para as releases, nunca para o repositorio
+# Releases e artefatos binarios nunca entram no Git (vao na aba Releases)
 releases/
 nao-enviar/
 
-# grandes demais para o GitHub e gerados localmente
+# Grandes demais para o GitHub e gerados localmente
 **/toolchain/
 **/build/
 **/games/
 **/generated/
+**/states/
 
-# artefatos de release nunca entram no repositorio
+# Artefatos de release e dados do usuario
 **/*.tar.xz
 **/*.tar.gz
 **/*.7z
 **/*.zip
 **/*.exe
+*.iso
+*.chd
+*.cso
+*.ps2
+*.log
+*.ppm
+*.wav
+*.png
+!android/app/src/main/res/**/*.png
+game_settings.ini
+game_settings.local.dev
+.directory
+*.pyc
+__pycache__/
+local.properties
+.gradle/
+.cxx/

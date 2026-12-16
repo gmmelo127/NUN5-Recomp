@@ -1,177 +1,188 @@
 # Changelog
 
-## 0.2 — correções finais (2026-12-13)
+Todas as mudanças relevantes do projeto. O formato segue uma organização por
+versão e por tipo de mudança (adicionado, alterado, corrigido, desempenho).
 
-### Fixed
-- **Resolution above 1080p no longer corrupts/freezes.** The wgpu upload
-  buffer was fixed at 8 MB; a 1440p frame is 14.7 MB and 4K is 33 MB, so
-  `wgpuQueueWriteBuffer` was rejected (`would end up overrunning the bounds`)
-  and every present was dropped. The buffer is now sized for 4K; a live
-  720p → 1440p change was verified without validation errors.
-- **GSdx and WebGPU use PCSX2 native scaling:** 720p/900p=2x, 1080p=3x,
-  1440p=4x, 4K=6x (3072x2688). The Windows `pcsx2-gsrunner.exe` was rebuilt
-  with the D3D12/Vulkan upload/readback guards; 1440p/4K run on D3D12.
-- **Renderer/API switch restarts reliably on Windows.** The restart now uses
-  `CreateProcessW` (the MinGW/Zig `_execv` failed with spaces/redirected
-  consoles); if the restart state cannot be loaded, the game boots normally
-  instead of closing.
-- **Master Mode menu on Select+Start stays open.** The auto-close used the
-  pause-only flag (`master_mode_menu_active`), closing the menu one frame
-  after opening it in the world. It now uses `master_mode_active` (scene 4:
-  world and pause). There is no on-screen hint, and the game-drawn
-  `Botón START : Abrir menú` prompt is removed from the HUD texture.
-- **Aspect Auto** reads the device/monitor aspect (16:9 fallback) and adapts
-  FOV and presentation; 4:3/16:9/21:9/32:9/Fit remain available.
-- **Bilinear is the default texture filter.** Nearest/Auto remain in the menu.
-- **Setup 0.2.** The wizard bitmap still said `RECOMP 0.1`; it now says
-  `RECOMP 0.2` (title/metadata/GUI/registry were already 0.2).
+## Em desenvolvimento — porte Android e melhorias
 
-## 0.2
+### Adicionado
 
-Release focused on stability and on the original game timing. The default is
-the native **30 fps** game speed.
+- **App Android arm64 (`android/`):**
+  - `MainActivity` sobre `SDLActivity` (paisagem, fullscreen imersivo, 60 Hz
+    solicitados ao SurfaceFlinger).
+  - Runtime + código gerado compilados em `libmain.so`; SDL2 para
+    janela/áudio/controle; apresentação wgpu (`libwgpu_native.so`).
+  - Backend GSdx ARM64/Vulkan do ARMSX2 (`libgsrunner.so`, GPL-3.0) como
+    processo auxiliar via IPC (pipes + memória compartilhada), com:
+    - modo `-serve` e seed sintético;
+    - upload direto de imagem, supressão de strips e `GSgifTransferAtomic`
+      para reassemblagem de FMV;
+    - cache de snapshot/render target;
+    - supressão do `Placement` (`PS2_GS_DISABLE_PLACEMENT=1`) para não prender
+      o helper aos little cores.
+  - Compatibilidade com páginas de 16 KB (`max-page-size=16384`) em
+    `libmain.so`, `libSDL2.so` e `libgsrunner.so`.
+  - Extração dos shaders/fontes do ARMSX2 para o armazenamento privado no
+    primeiro boot.
+- **Overlay de desempenho Android:**
+  - FPS render/lógica, frametime, CPU/GPU reais do aparelho, clock médio da
+    CPU em GHz, RAM do jogo (processo principal + GSdx), RAM do aparelho,
+    resolução interna/escala do GSdx, status térmico e economia de bateria.
+  - `PS2_STATS=1` grava uma linha por segundo no log; `PS2_OVERLAY=0` oculta o
+    overlay.
+- **Controles touch Android:**
+  - Botões do pad PS2 (D-pad, face, L1/L2/R1/R2, L3/R3, Select/Start e sticks
+    analógicos L/R) desenhados sobre o jogo; layout normalizado persistido em
+    `SharedPreferences` (`touch_overlay`).
+  - `EDITAR`: arraste de botões; os quatro botões de face movem-se em grupo e
+    os quatro direcionais também. `SALVAR` grava o layout.
+  - Formatos: L1/L2/R1/R2 quadrados arredondados; Select/Start retangulares.
+  - Barra `FPS ON/OFF`, `EDITAR`, `SALVAR`, `OCULTAR`; ao ocultar, somente um
+    ícone translúcido de 3 barras no canto superior direito permanece para
+    reabrir o overlay.
+  - Recomp Settings acessível pelos botões touch: Quadrado abre/fecha no Mode
+    Select, Select+Start abre no Master Mode; D-pad, L1/R1, Cross e Círculo
+    navegam, trocam seção, confirmam e voltam.
+- **Pipeline Android:** `scripts/android/` com build do backend ARMSX2, build
+  do APK e instalação via adb; `docs/android.md` documenta o fluxo completo.
+- **Build web/nativo e desenvolvimento:** preservada a versão de navegador
+  (WebGPU) e documentação técnica em `docs/architecture.md`.
 
-### Fixed
-- **FMV no longer corrupts the particle palette.** The synthetic FMV
-  reassembly used to write its composite texture over the game's particle
-  CLUT (`CBP 0x2C84`), so the battle smoke/dust rendered as hard opaque
-  polygons. The runtime now saves the VRAM region the synthetic texture will
-  cover and restores it when the movie ends (`[fmvsave]`/`[fmvrestore]`).
-- **MTVU Off is now the default — this was the real cause of the Windows
-  "30 fps" lag.** With MTVU On the VU1 worker thread is idle while the EE
-  blocks in the VU-thread handoff (`sync_vu_thread`/`wait_for_work`); on
-  Windows this added latency and dropped 3D scenes to ~30 fps. With MTVU Off
-  the game keeps 60 fps. Linux does not show the regression, but Off is also
-  slightly faster there and is the default on both platforms.
-- **D3D renderer-name fix.** PCSX2's GSRunner accepts `dx11`/`dx12`, but the
-  recomp sent `d3d11`/`d3d12`; the D3D12/D3D11 backends exited with code 1
-  and silently fell back to Vulkan. The IPC now maps `d3d11 -> dx11` and
-  `d3d12 -> dx12`, and the project patch also accepts both spellings.
-- **Installer boot/exploration runs use the software GS.** With GSdx and no
-  window the game stopped at `[iop-tty] SNDBASE:Debug Printf Off` during the
-  installer's boot test/exploration, so the setup appeared frozen. The
-  headless runs now set `PS2_GS_BACKEND=software` (port_win.py/port.sh).
-- **Install no longer explores the whole game by default.** The packages ship
-  `games/naruto/entries.txt` (a list of code entry-point addresses, no game
-  code) and `scripts/vu1_manifest.txt`; the installers pass `--no-explore` and
-  do a single build. The previous Windows flow ran up to 4 exploration passes
-  of 12000 frames and rebuilt all 1500+ generated units each round, which
-  could take a very long time. Reinstalls now reuse the existing folder
-  (`games/`, `generated/`, `build/` are preserved), and `build_win.py` keys
-  the object cache by source content instead of mtime, so rewriting identical
-  generated files no longer triggers a full recompile. The Windows installer
-  also detects the previous install (last path/common paths) and preselects
-  it.
-- **Single API option; DirectX presentation is back.** The redundant Graphic
-  API item was removed. The single **API** item now controls both the GSdx
-  renderer and the wgpu presentation: Auto/D3D12/D3D11/Vulkan. D3D12/D3D11
-  pair the GSdx DirectX backend with a DirectX 12 presentation, Vulkan uses
-  Vulkan for both, and Auto picks the platform default. The GSdx runner and
-  the wgpu DX12 presentation both use the bundled `dxcompiler.dll`.
-- **Fixed the >1080p screen corruption.** The GSdx internal upscale is capped
-  at 3x (4x/6x corrupt the image above 1080p); the presentation scales the 3x
-  image to 1440p/4K. A windowed surface is clamped to the desktop work area,
-  and aspect correction no longer grows the window beyond it.
-- **FPS default is the presented 30 fps for the native game.** The menu FPS
-  is the presentation rate; with Retime Off the native 30 fps now defaults to
-  30 instead of presenting duplicated 60 Hz frames, so external counters such
-  as MSI Afterburner read 30. The 60 fps retime uses 60; 120 remains for
-  high-refresh displays. The title shows both FPS Lógica and FPS Render.
-- **Master Mode hint only while paused, with GSdx.** The game's menu-state
-  word at `0x617CE8` sets bit `0x800` only while the Master Mode pause is
-  open; the world, the opening cutscene and Mode Select keep it clear (battle
-  uses `0x2020`). The runtime now uses that flag instead of raster/texture
-  heuristics, so the hint/menu cannot appear in the world and work with GSdx.
-- **NSIS installer uses the entry-point list instead of four long
-  explorations.** The setup called `port_win.py --frames 12000 --rounds 4`
-  even though the package ships `entries.txt`, so it spent a long time
-  exploring with no visible progress. It now passes `--no-explore` when the
-  list exists and shows the detail log; the first build still compiles the
-  game on Windows (Zig cannot build under Wine).
-- **Installer no longer hangs or leaves a headless process behind.** Headless
-  exploration and the boot smoke test run with `PS2_GS=off` (no wgpu device)
-  and have timeouts; closing the setup kills the child. A leftover headless
-  process also made the game look slow, because it kept using the GPU/CPU.
-- **Extracted ISO folder support.** `--disc` accepts a directory. The runtime
-  assigns synthetic LSNs and reads the files from the tree, so the game can be
-  run from an extracted ISO folder; `scripts/disc.py` and the installers
-  accept a folder too.
-- **Pause-menu modding.** The Master Mode Start screen is a 2D radial menu
-  (`advgauge.ccs` plus `advmap/advstatus/advitem/continue/maptip`) drawn over
-  the frozen world; `home.ccs` is the house/hub menu. `scripts/extract_pause.py`
-  extracts those CCS scripts and their 393 asset paths/symbols, and
-  `PS2_DUMP_TEX_ALL` captures the UI atlases from VRAM. The composed screen is
-  captured with `PS2_PRESENT_DUMP`. See `docs/MODS-PAUSE.md`.
-- **Texture dump uses the CLUT, RGBA alpha and a C/C++ view for CCS.** PSMT4/PSMT8 dumps
-  now resolve the palette loaded by TEX0/TEXCLUT (the previous images wrote the
-  raw palette index, so they looked corrupted). `PS2_DUMP_TEX_RGBA=1` writes
-  PAM RGBA, preserving transparency, so the text does not blend into a black
-  background; the menu's text atlas is readable after a vertical flip. `scripts/ccs2cpp.py` converts a `.ccs` into
-  `.ccs.h`/`.ccs.cpp` (assets, symbols and the original bytecode) plus an
-  annotated listing; it is a data representation, not a decompilation of the
-  script VM.
-- **Windows performance checked under Wine/Proton.** `build_win.py` now uses
-  `--march native` by default (the setup compiles on the target), with
-  `--march haswell` for a portable build. `docs/TESTES-WINE.md` has the exact
-  Wine/Proton commands and measured results.
-- **PS2_PERF/PS2_VU_STATS removed from the launchers.** They add measurable
-  overhead (and only print on a clean exit); enable them only for diagnostics.
-- **Windows package ships the 0ccef7d runner** (built from the project's
-  PCSX2 revision) with the D3D alias. D3D12 is still the default API, with the
-  D3D12 -> D3D11 -> Vulkan fallback.
-- **Windows GSdx now defaults to D3D12**, with an automatic fallback
-  **D3D12 -> D3D11 -> Vulkan**, and a new **Recomp Settings > GSdx API**
-  option (Auto / D3D12 / D3D11 / Vulkan). The integration used to force
-  Vulkan; the native D3D12/D3D11 path is the better choice on Windows.
-  PCSX2 2.x has D3D11, D3D12, OpenGL and Vulkan (not D3D9/10). The fallback
-  only runs when the API is Auto.
-- **Use the runner from the project's PCSX2 revision (0ccef7d).** A runner
-  built from 8f1e37b59 was slower in our tests; the 0ccef7d build is the
-  recommended one.
-- **GSdx IPC command batching.** A battle sent many small pipe commands per
-  frame (one per GIF segment). On Windows each `WriteFile` costs much more
-  than a Linux `write()`, which showed up as EE/dispatch time in the `[perf]`
-  line and as battle lag. Command headers are now buffered and written in a
-  few calls per presented frame.
-- **Windows build/link fixed.** `memory.cpp` no longer includes
-  `<execinfo.h>`/`backtrace()` on Windows, and the build scripts embed
-  `hw.wgsl` (`kHwShader`), which the 0.2 GPU renderer requires. The installer
-  now shows the last lines of `install.err.log` and the full log paths when
-  the build fails, instead of a bare "veja install.log".
-- **60 fps retime fixes kept for the non-battle screens**: title/menu timers,
-  Mode Select, clouds, noren banners, lanterns and the character animation
-  step (half-step / content-tick gates, R329-R336).
+### Corrigido
 
-### In progress
-- **Real 60 fps.** The optional 60 fps mode still runs the battle character
-  animations at 2x (the jump and the keyframed root motion). It is marked
-  "(em andamento)" in the settings menu and remains **Off** by default. The
-  native 30 fps path is the supported, correct-speed path for this release.
-- Pose interpolation for 30 Hz logic + 60 Hz presentation is experimental and
-  currently unstable (`PS2_INTERP_SYNC` can raise SIGFPE).
+- **Velocidade original das animações de luta em 30 fps:**
+  - O `PALtoNTSC_fixed.pnach` original reescalava 35 constantes de tempo
+    (`3.6f -> 3.0f`) e ~8344 valores de RAM por 25/30, mantendo a velocidade
+    PAL lenta. As constantes do código gerado voltaram a `0x40666667` e o
+    pnach em `config/PALtoNTSC_fixed.pnach` mantém apenas os patches de modo
+    de vídeo/MSF.
+  - O `patches.txt` de runtime usa entradas `place 2` para restaurar os
+    valores originais na RAM em todo boot/quadro, compatibilizando save states
+    antigos (`training.ps2`, `battle_before_jump.ps2` etc.).
+  - Medição no aparelho de referência (30/30 fps): pulo ~0,83 s (~25 atualizações) contra
+    ~0,93 s antes e ~0,87 s (~26 atualizações) no PCSX2 a 30 fps.
+- **Build desktop (`host/main.cpp`):** separação de `app_main()` e `main()`
+  para Android; corrigido o linker do runner nativo que puxava `main` de um
+  `vurecomp.cpp` gerado.
+- **Memória no Android (aparelhos de 4 GB):** pipelines computacionais do GS
+  WebGPU interno não são mais compiladas quando o GSdx está ativo; RSS caiu de
+  ~2 GB (morte por LMK no boot) para ~0,5 GB.
+- **Master Mode / pause:** menu e dica usam a palavra de estado do próprio
+  jogo (`0x617CE8`, bit `0x800`); evita heurísticas de raster/textura e o
+  aviso `Botón START : Abrir menú` foi removido do HUD.
+- **Estabilidade Android:** pausa/retomada em segundo plano libera e recria a
+  superfície Vulkan; pacer de apresentação usa timestamps reais do
+  `Choreographer` (`32–33 ms` estáveis em 30 Hz).
+- **GSdx acima de 1080p:** guardas de upload/readback D3D12 e Vulkan evitam
+  corrupção/travamento em 1440p/4K; a superfície é limitada à área útil da
+  tela e o aspecto não expande a janela além dela.
+- **Diagnósticos:** removidos caminhos fixos de ambiente de desenvolvimento
+  de ambiente de desenvolvimento; dumps/CSV opcionais usam `PS2_DEBUG_DIR` ou
+  o diretório temporário do sistema.
 
-### Renderer
-- **Renderer option in Recomp Settings** (GSdx / WebGPU). **GSdx is the
-  default** on Linux and Windows; the internal WebGPU renderer remains as the
-  fallback (and as an explicit choice). The choice is saved in
-  `game_settings.ini` and applied on the next start.
-- **The packages bundle the GSdx backend** in `toolchain/gsdx/`, so the
-  installed game runs on the PCSX2 hardware renderer without a separate
-  build: Linux ships the ELF `pcsx2-gsrunner` + `resources/`; Windows ships
-  `pcsx2-gsrunner.exe` + its runtime DLLs + `D3D12/` + `resources/`.
-- **Win32 port of the backend IPC**: the recomp now spawns the runner with
-  `CreateProcess`, anonymous pipes and inherited section handles (the POSIX
-  path used `posix_spawn`/`memfd`/fds). The PCSX2 patch reads the handles via
-  `PS2_GS_*_HANDLE`.
-- **Windows runner build script** (`scripts/build_gsdx_backend_win.ps1`):
-  applies `patches/pcsx2-gsdx-backend.patch`, builds `pcsx2-gsrunner.exe` with
-  Visual Studio/CMake and stages the runtime DLLs (`deps/bin`), `D3D12/`,
-  `resources/` and the GPL notices next to it. The release already includes a
-  prebuilt runner; the script is for rebuilding/updating it.
+### Desempenho
 
-### Build
-- `PS2_DEV_BUILD=ON` compiles the developer tools: the DEBUG settings section,
-  Select+Start / controller Back+Start to open it, and the F12 screenshot.
-  Release builds (the default, `PS2_DEV_BUILD=OFF`) do not include them.
-- Large development artifacts are ignored by git (savestates, RAM dumps,
-  probe output, local `game_settings.ini`).
+- **GSdx/WebGPU/GIF e IPC no Android:**
+  - GSdx Vulkan como padrão; WebGPU interno como fallback.
+  - Roteamento do VU1 em thread própria (MTVU On fixo no Android) e remoção
+    de `getenv` em hot paths.
+  - Reassemblagem de FMV por upload direto, sem strips costurados.
+  - `writeTexture` RGBA8 + blit bilinear por hardware no swapchain para
+    quadros externos do GSdx; o blit antigo de 4 leituras por pixel continua
+    só para AA/overlay/dumps.
+  - Ouvinte de vsync (`Choreographer` por JNI), pacer com fase segura e
+    margem de 12 ms, e período real do painel no pace NTSC.
+- **Resoluções acima de 720p:**
+  - `effective_upscale_height()` limita o upscale interno do GSdx à altura que
+    realmente cabe na tela (em painel 1080p, 1440p/4K usam 3x em vez de
+    4x/6x, mantendo a saída configurada).
+  - A largura de captura capada (ex.: `2340 -> 2304`) é arredondada para
+    múltiplo de 64 pixels, mantendo o caminho rápido `writeTexture` em vez do
+    shader pesado de 4 leituras por pixel.
+  - Quadros repetidos do backend não são reenviados à GPU.
+  - Fallback adaptativo: se o backend pular requisições de captura por
+    backpressure e não sustentar 30 fps no upscale interno atual, reduz um
+    passo o upscale interno mantendo a resolução de apresentação; o estado
+    reinicia ao trocar de resolução.
+  - Resultado no aparelho de referência (batalha, aniso 16x, vsync Off): 4K subiu de ~16 fps
+    (GPU 96%) para 30/30 fps (`PerfLog` ~29–30 fps, GPU ~37–49%);
+    1440p/1080p/1600x900 em 30/30 fps.
+- **Renderização/áudio:** otimizações em NEON (IPU YCbCr/IDCT, VU1
+  `vfix`/`mac_bits`/`vftoi`), caches de kernel EE/IOP, interpretador IOP e
+  wake do ring sem RMW atômico.
+- **Builds:** `build_win.py` usa hash de conteúdo no cache de objetos;
+  `--march native` por padrão no Windows com opção `--march haswell`.
+
+### Limitações conhecidas
+
+- O retime de 60 fps continua opcional e **em andamento**: acelera animações
+  de luta em 2x; o padrão recomendado é Retime Off (30 fps nativos).
+- Código gerado, ELF, ISO, texturas, áudio e save states não fazem parte do
+  repositório.
+- `libgsrunner.so` é GPL-3.0 (ARMSX2/PCSX2) e roda como processo separado; o
+  shaderc do zip do ARMSX2 exige baixar glslang/SPIRV-Tools/SPIRV-Headers no
+  build Android.
+
+## 0.2 — 2026-12-13
+
+Versão focada em estabilidade e no timing correto do jogo. O padrão é a
+velocidade nativa de 30 fps.
+
+### Corrigido
+
+- **Paleta de partículas após FMV:** o composite sintético de FMV não escreve
+  mais sobre a CLUT de partículas (`CBP 0x2C84`); a região de VRAM é salva e
+  restaurada ao final do filme.
+- **MTVU Off como padrão no Windows:** MTVU On deixava a thread VU1 ociosa
+  durante o handoff no EE e derrubava cenas 3D para ~30 fps; Off mantém 60 fps.
+- **Nomes de renderer D3D:** compatibilidade `dx11/dx12` no IPC do GSdx e no
+  patch do PCSX2.
+- **Instalador/exploração headless:** usa renderer GS software (`PS2_GS=off`)
+  nos testes de boot/exploração, evitando travamento aparente do setup.
+- **Instalação mais rápida:** `entries.txt` e manifesto VU1 no pacote;
+  instalação usa `--no-explore` e reaproveita `games/`, `generated/` e
+  `build/`. Builds incrementais usam hash de conteúdo.
+- **API única e apresentação DirectX:** opção `API` controla GSdx e
+  apresentação (Auto/D3D12/D3D11/Vulkan); `dxcompiler.dll` incluído no pacote.
+- **Corrupção acima de 1080p:** proteção de upload/readback D3D12/Vulkan.
+- **FPS padrão 30:** com Retime Off o jogo nativo apresenta 30 fps (mostrando
+  FPS Lógica e FPS Render no título).
+- **Dica do Master Mode:** aparece somente com o pause aberto (flag do jogo em
+  `0x617CE8`, bit `0x800`).
+- **Instalador NSIS:** usa a lista de entry points, não bloqueia a janela
+  durante o build, mostra log detalhado e encerra processos filhos ao fechar.
+- **ISO extraída em pasta:** `--disc` aceita diretório com `DATA/`, `PRG/` e
+  `MODULES/`, com LSNs sintéticos.
+- **Dump de texturas e CCS:** dumps PSMT4/PSMT8 resolvem CLUT/alpha; adicionado
+  `scripts/dev/ccs2cpp.py`.
+- **Ferramentas de diagnóstico:** `PS2_PERF`/`PS2_VU_STATS` fora dos launchers.
+- **Build Windows:** `memory.cpp` sem `<execinfo.h>`/backtrace no Windows e
+  embedding de `hw.wgsl` corrigido.
+
+### Alterado
+
+- **Renderer:** GSdx (PCSX2) como padrão no Linux/Windows, com WebGPU interno
+  como fallback; opção no Recomp Settings salva em `game_settings.ini`.
+- **GSdx/PCSX2:** pacotes incluem runner (`pcsx2-gsrunner` + `resources/`),
+  IPC Win32 (`CreateProcess`/pipes/seções herdadas) e patches do projeto.
+- **Aspecto Auto:** lê a proporção do dispositivo (fallback 16:9) e ajusta FOV
+  e apresentação; 4:3/16:9/21:9/32:9/Fit continuam no menu.
+- **Filtro:** Bilinear é o padrão; Nearest/Auto permanecem opcionais.
+- **Documentação e empacotamento:** scripts de setup/portabilidade, guia GSdx
+  Windows e suporte a Wine/Proton para validação.
+
+### Adicionado
+
+- **Pacotes de release:** Windows (instalador NSIS e `.7z` portátil com
+  toolchain) e Linux x86_64 (`toolchain-0.2`).
+- **Investigação do menu de pausa:** extração de streams CCS/CVM e assets de
+  UI (`scripts/dev/`), documentada em
+  `docs/development/MODS-PAUSE.md`.
+- **`PS2_DEV_BUILD=ON`:** menu DEBUG com atalhos e captura de tela.
+
+## 0.1 — base inicial
+
+- Recompilador estático MIPS (`eerecomp`), runtime PS2 (`runtime/`), runner
+  nativo, pipeline de portabilidade e versão web WebGPU.
+- Primeiros jogos suportados (Gran Turismo 4 e God of War II) e base para
+  portar outros títulos.

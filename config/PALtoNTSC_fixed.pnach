@@ -1,0 +1,12 @@
+gametitle=Naruto Ultimate Ninja 5 [SLES 55605] (PAL-M)
+description=Changes the Video Mode from PAL to NTSC (video-mode patches only; timing stays original NTSC speed)
+author=zMath3usMSF, Bit.Raiden
+[NTSC Video Mode]
+patch=1,EE,2010674C,extended,00000000
+patch=1,EE,20106750,extended,24040002
+patch=1,EE,2010B54C,extended,3C048000
+patch=1,EE,205B938C,extended,46534D00
+// The original patch also rewrote 35 float constants (3.6f -> 3.0f) and
+// ~8344 timing data values by 25/30 so PAL logic ran at 25 Hz. Those timing
+// rewrites made battles/jumps ~20% slower at 30 updates/s and were removed;
+// keep only the video-mode/MSF patches above.

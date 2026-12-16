@@ -1,128 +1,184 @@
 # NUN5-Recomp
 
-Recompilação estática de **Naruto Shippuden: Ultimate Ninja 5** (PlayStation 2)
-para PC. O código MIPS do jogo é traduzido para C++ e compilado nativamente; o
-resto do console (VU1, GS, IOP, SPU2) é reimplementado no runtime.
+Recompilação estática de **Naruto Shippuden: Ultimate Ninja 5** (`SLES-55605`,
+PlayStation 2) para Linux, Windows, Android e web. O código MIPS da Emotion
+Engine é traduzido para C++ e compilado nativamente; o restante do console
+(VU1, GS, IOP, SPU2, IPU) é implementado no runtime.
 
-**Nenhum código do jogo é distribuído.** Cada usuário gera a build na própria
-máquina a partir da sua ISO. O download traz só a ferramenta.
+> **Legal:** este repositório não contém ISO, ELF, código gerado, texturas,
+> áudio ou qualquer outro dado do jogo. Use apenas uma cópia legal da sua ISO.
 
-## Versão e changelog
+## Versão e documentação
 
-A versão atual é **0.2**. O changelog completo está em
-[CHANGELOG.md](CHANGELOG.md); o resumo em português está em
-[MUDANCAS.txt](MUDANCAS.txt).
+- **Versão publicada: [0.2](https://github.com/gmmelo127/NUN5-Recomp/releases/tag/v0.2)**,
+  com melhorias em desenvolvimento no código (porte Android arm64, correção da
+  velocidade das animações e desempenho acima de 720p).
+- **Guia de instalação (releases, toolchain e código-fonte):**
+  [docs/instalacao.md](docs/instalacao.md)
+- **Requisitos por plataforma:** [Linux](docs/linux.md),
+  [Windows](docs/windows.md), [Android](docs/android.md)
+- **Licenças das ferramentas e componentes:** [docs/licenses.md](docs/licenses.md)
+  e [CREDITS.md](CREDITS.md)
+- **Histórico de mudanças:** [CHANGELOG.md](CHANGELOG.md)
+- **Licença do código original:** [MIT](LICENSE)
 
-## Como funciona
+## Instalação rápida
 
-- `eerecomp` traduz o executável MIPS (EE) para C++ unidade por unidade.
-- `vurecomp` compila os microprogramas da VU1. Os 63 programas usados pelo jogo
-  são recuperados **estaticamente** do ELF pelo manifesto
-  `scripts/vu1_manifest.txt` (192 programas com os alvos de salto), então nada
-  é interpretado em jogo.
-- O runtime emula o resto do console: VU1, GS (wgpu/Vulkan), IOP, SPU2, IPU e
-  memory card. A renderização é feita em compute shaders na GPU.
-- A build é gerada e compilada na máquina do usuário; a ISO nunca é enviada
-  para lugar nenhum.
+### Pacotes prontos (recomendado para jogar)
 
-## O que tem no repositório
+Baixe o pacote da sua plataforma na aba de releases do projeto:
+<https://github.com/gmmelo127/NUN5-Recomp/releases> (versão atual:
+[v0.2](https://github.com/gmmelo127/NUN5-Recomp/releases/tag/v0.2)).
+Guia comparativo de releases, toolchain e código-fonte:
+[docs/instalacao.md](docs/instalacao.md).
 
-```text
-windows/   ferramenta de dev Windows (fonte + scripts + instalador.nsi)
-linux/     ferramenta de dev Linux   (fonte + scripts)
-```
+- **Windows 10/11 x64:** execute `naruto5-recomp-setup-0.2-win64.exe` ou
+  extraia o `.7z` e rode `instalar.bat`. O pacote já inclui Zig, Python, SDL2,
+  wgpu-native e o backend GSdx.
+- **Linux x86_64:** extraia `naruto5-recomp-toolchain-0.2-linux-x86_64.tar.xz`
+  e rode `./instalar.sh /caminho/Naruto5.iso`; depois `./jogar.sh`.
+  Guia completo: [docs/linux.md](docs/linux.md).
 
-As duas pastas contêm a **mesma fonte** (`runtime/`, `recomp/`, `host/`,
-`menu/`, `scripts/`, `CMakeLists.txt`, patches). O que muda é só a camada do
-sistema: `.bat`/`.ps1` no Windows e `.sh` no Linux.
+Os pacotes não baixam nem distribuem dados do jogo: a build é gerada na sua
+máquina a partir da sua ISO. É necessário um driver Vulkan (Linux/Android) ou
+DirectX 12/Vulkan (Windows) funcionando.
 
-O `toolchain/` (Zig, Python, SDL2, wgpu) **não** está no repositório por causa
-do limite de 100 MB do GitHub. Ele vai embutido nos pacotes da aba
-[**Releases**](https://github.com/gmmelo127/NUN5-Recomp/releases).
+### Linux a partir do código-fonte
 
-## Instalação
-
-### Windows 10/11 x64
-
-Baixe `naruto5-recomp-setup-0.2-win64.exe` na aba Releases e execute.
-
-O wizard pede a pasta e a ISO, gera o C++, compila e cria os atalhos. O pacote
-já inclui Zig, Python, SDL2 e wgpu: **não é preciso instalar mais nada**.
-Também há o `naruto5-recomp-toolchain-0.2-win64.7z` (portátil, extrair e rodar
-`instalar.bat`).
-
-### Linux x86_64
-
-Baixe `naruto5-recomp-toolchain-0.2-linux-x86_64.tar.xz` na aba Releases.
+Requisitos: `g++` 13+ ou `clang++` 14+ (C++20 `<format>`), CMake 3.20+,
+Ninja, Python 3, SDL2 **com arquivos de desenvolvimento** e driver Vulkan.
 
 ```bash
-tar -xJf naruto5-recomp-toolchain-0.2-linux-x86_64.tar.xz
-cd naruto5-recomp-toolchain-0.2-linux-x86_64
-./instalar.sh "/caminho/para/Naruto5.iso"
+# Debian/Ubuntu/Mint
+sudo apt install g++ cmake ninja-build python3 libsdl2-dev libvulkan1 mesa-vulkan-drivers
+
+git clone --recurse-submodules <URL-do-repositorio> ps2-web-recomp
+cd ps2-web-recomp
+./instalar.sh /caminho/Naruto5.iso
 ./jogar.sh
 ```
 
-Requisitos:
+O instalador compila o recompilador, gera o C++ do jogo em `generated/naruto/`
+e compila `build/native-naruto/ps2run`. O backend GSdx (GPL-3.0) é opcional:
+sem ele o jogo usa o renderer WebGPU interno, mais lento. Veja
+[docs/linux.md](docs/linux.md) para detalhes, dependências do GSdx e solução de
+problemas.
 
-- driver **Vulkan** funcionando (Mesa/RADV, NVIDIA ou Intel);
-- `g++` 13+ **ou** `clang++` 14+ (C++20 `<format>`);
-- `cmake` 3.20+, `ninja` e `python3`;
-- SDL2 já vem no pacote.
+### Windows a partir do código-fonte
+
+O caminho recomendado para usuários é o pacote pronto. Para compilar o
+runtime/recompilador no Windows são necessários Visual Studio 2022 (carga C++),
+CMake, Git e os submodules; o guia de build, GSdx e diagnóstico está em
+[docs/windows.md](docs/windows.md).
+
+### Android (arm64)
+
+O app Android usa SDL2, apresentação wgpu e o backend GSdx ARM64/Vulkan do
+ARMSX2 como processo auxiliar, com fallback para o renderer WebGPU interno.
+Inclui overlay de performance, botões touch customizáveis e acesso ao Recomp
+Settings pelos controles na tela.
+
+- Build do APK, backend GSdx e instalação dos dados via adb:
+  [docs/android.md](docs/android.md).
+- Comandos resumidos:
 
 ```bash
-# Debian / Ubuntu / Mint
-sudo apt install g++ cmake ninja-build python3 libvulkan1 mesa-vulkan-drivers
+# 1) backend GSdx (opcional se já houver android/app/src/main/jniLibs/arm64-v8a/libgsrunner.so)
+ARMSX2_DIR=/caminho/ARMSX2-master scripts/android/build_android_gsrunner.sh
 
-# Fedora
-sudo dnf install gcc-c++ cmake ninja-build python3 vulkan-loader mesa-vulkan-drivers
+# 2) APK release
+PS2_SDL2_DIR=/caminho/SDL2-2.30.11 \
+PS2_WGPU_DIR=/caminho/wgpu-android \
+scripts/android/build_android.sh
 
-# Arch / Manjaro
-sudo pacman -S gcc cmake ninja python vulkan-radeon
-
-# openSUSE
-sudo zypper install gcc-c++ cmake ninja python3 libvulkan1 Mesa-libvulkan1
+# 3) instalar APK e enviar SLES_556.05 / jogo.iso / patches / memcard
+scripts/android/install_android.sh
 ```
 
-O `instalar.sh` confere tudo e diz o que falta antes de começar. O passo a
-passo completo está em `LEIA-ME.txt` dentro do pacote.
+### Build web (opcional)
 
-### Compilar a ferramenta a partir do código
+O motor também gera a versão de navegador (WebGPU). O pipeline genérico é
+descrito em [docs/architecture.md](docs/architecture.md):
 
-O pacote de release já traz o toolchain pronto. Para usar esta árvore
-diretamente:
+```bash
+scripts/port.sh naruto /caminho/Naruto5.iso
+python3 scripts/serve.py build/web-naruto games/naruto/disc.iso
+# abra http://localhost:8620/
+```
 
-- **Windows:** copie `toolchain/` do pacote `.7z` para
-  `windows/naruto5-recomp-toolchain-0.2-win64/` e rode `instalar.bat`.
-- **Linux:** rode `linux/naruto5-recomp-toolchain-0.2-linux-x86_64/scripts/setup.sh`
-  (baixa o wgpu-native e compila `eerecomp`/`vurecomp`) e depois
-  `./instalar.sh`.
+## Estrutura do projeto
 
-## Jogar
+```text
+├── android/              app Android (Gradle + Java + CMake/NDK)
+├── assets/               ícone do aplicativo
+├── cmake/                helpers de build
+├── config/               patches de referência (PAL→NTSC e widescreen)
+├── docs/                 documentação por plataforma e desenvolvimento
+├── host/                 executável nativo, janela SDL e ponte Android/JNI
+├── menu/                 definição do Recomp Settings
+├── patches/              patches de código do PCSX2/GSdx e ARMSX2
+├── recomp/               recompilador estático MIPS (eerecomp/vurecomp)
+├── runtime/              runtime PS2 (EE, IOP, VU, GS, SPU2, IPU)
+├── scripts/              pipeline de portabilidade/build
+│   ├── android/          build do APK, GSdx Android e instalação adb
+│   └── dev/              utilitários de investigação de assets
+├── web/                  shell e runtime da versão de navegador
+├── CHANGELOG.md          histórico de mudanças
+├── CREDITS.md            créditos e licenças de terceiros
+├── CMakeLists.txt        build nativo e web
+├── instalar.sh           instalador Linux (código-fonte)
+├── jogar.sh              launcher Linux
+└── desinstalar.sh        remove build e cache gerados
+```
 
-- **Windows:** atalho criado pelo instalador, ou `jogar.bat`.
-- **Linux:** `./jogar.sh` (ou `./jogar.sh /caminho/para/outra.iso`).
+Diretórios gerados em tempo de build/uso (`build/`, `generated/`, `games/`,
+`states/`, `android/.gradle/`, `android/app/.cxx/`, `android/app/build/`) não
+são versionados.
 
-O log de cada sessão fica em `games/naruto/last_run.log`; a linha `[perf]`
-mostra o tempo de frame (`ms/frame`), o tempo de CPU (`cpu`), o tempo da EE
-(`ee`) e se algum programa VU1 ficou fora da tabela AOT (`aot hits/misses`).
+## Uso e controles
 
-## Solução de problemas
+- **Teclado:** setas = D-pad, `Z/X/A/S` = Cross/Circle/Square/Triangle,
+  `Q/W/1/2` = L1/R1/L2/R2, `Enter/Backspace` = Start/Select.
+- **Controle:** gamepads USB/Bluetooth via `SDL_GameController`.
+- **Android:** botões touch na tela; arraste no modo EDITAR; ocultar deixa
+  apenas o ícone translúcido de 3 barras para reabrir. O Recomp Settings abre
+  com Quadrado no Mode Select, Select+Start no Master Mode e pode ser navegado
+  pelos botões touch.
+- **Recomp Settings:** renderer (GSdx/WebGPU), API, resolução, filtro,
+  anisotropia, FPS e Retime; a configuração é salva em `game_settings.ini`.
 
-- **Tela preta / "no Vulkan device"** — o driver Vulkan não está funcionando.
-  Teste com `vulkaninfo`. Em notebook com GPU híbrida, force a dedicada com
-  `DRI_PRIME=1 ./jogar.sh` (Linux) ou pelo painel da AMD/NVIDIA (Windows).
-- **Erro de `<format>` ou g++ antigo** — instale GCC 13+ ou use
-  `CXX=clang++ ./instalar.sh`.
-- **`cmake`/`ninja` não encontrado** — instale os pacotes da seção Linux.
-- **Lentidão** — veja `[perf]` no log. Se `aot` tiver misses, rode de novo (os
-  programas que faltaram são compilados ao sair). Se `cpu` estiver baixo e
-  `ms/frame` alto, o limite é a GPU: reduza `anti_aliasing` em
-  `game_settings.ini`.
-- **Remover a build** — `./desinstalar.sh` (Linux) ou o desinstalador
-  (Windows). A ISO e os saves não são tocados.
+## Diagnóstico e problemas comuns
 
-## Legal
+- Log principal: `games/naruto/last_run.log` (ou
+  `files/recomp.log` no Android).
+- Log do GSdx: `files/gsrunner.log` no Android ou saída do processo no
+  desktop; procure `[gsdx] backend ready`.
+- Tela preta: verifique o driver Vulkan (`vulkaninfo`) ou DirectX 12 e, em
+  notebooks com GPU híbrida, force a GPU dedicada (`DRI_PRIME=1 ./jogar.sh` no
+  Linux).
+- Build lenta/antiga: remova `build/` e rode `./instalar.sh` novamente
+  (Linux); no Windows, use `--clean`.
+- Mais detalhes: [docs/linux.md](docs/linux.md),
+  [docs/windows.md](docs/windows.md), [docs/android.md](docs/android.md).
 
-A ferramenta é MIT. O jogo, a ISO e qualquer código gerado a partir dela
-pertencem aos seus donos. Este repositório não distribui o jogo nem material
-derivado dele.
+## Documentação
+
+- [docs/instalacao.md](docs/instalacao.md) — releases, toolchain, requisitos
+  e instalação a partir do código-fonte
+- [docs/licenses.md](docs/licenses.md) — licenças das ferramentas/componentes
+  e obrigações da GPL-3.0
+- [docs/linux.md](docs/linux.md) — instalação e build no Linux
+- [docs/windows.md](docs/windows.md) — uso e desenvolvimento no Windows
+- [docs/android.md](docs/android.md) — arquitetura, build e uso no Android
+- [docs/architecture.md](docs/architecture.md) — notas técnicas do motor
+- [docs/development/MODS-PAUSE.md](docs/development/MODS-PAUSE.md) —
+  investigação do menu de pausa/assets (desenvolvimento)
+
+## Licença e créditos
+
+O código original deste repositório é **MIT** (veja [LICENSE](LICENSE)). O
+backend GSdx/PCSX2 e o runner Android ARMSX2 são **GPL-3.0** e rodam como
+processos separados; SDL2 é zlib, wgpu-native é MIT/Apache-2.0, Zig é MIT,
+Python é PSF-2.0, CMake/Ninja e as bibliotecas auxiliares mantêm suas próprias
+licenças. Resumo completo em [docs/licenses.md](docs/licenses.md) e
+[CREDITS.md](CREDITS.md).

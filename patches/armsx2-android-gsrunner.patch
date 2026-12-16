@@ -1,0 +1,893 @@
+--- a/pcsx2-gsrunner/Main.cpp
++++ b/pcsx2-gsrunner/Main.cpp
+@@ -3,11 +3,14 @@
+ 
+ #include <algorithm>
+ #include <atomic>
++#include <cerrno>
++#include <sys/stat.h>
+ #include <chrono>
+ #include <csignal>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
++#include <cstdint>
+ #include <string>
+ #include <deque>
+ #include <functional>
+@@ -20,6 +23,8 @@
+ 
+ #ifdef _WIN32
+ #include "common/RedtapeWindows.h"
++#else
++#include <sys/mman.h>
+ #endif
+ 
+ #ifdef __linux__
+@@ -167,6 +172,28 @@
+ static std::optional<bool> s_use_window;
+ static bool s_no_console = false;
+ 
++// ---- recomp GSdx backend serve mode (GIF stream in, RGBA frames out) ------
++static bool s_serve = false;
++static int s_aspect_override = -1;
++static u8* s_shm = nullptr;
++static std::size_t s_shm_size = 0;
++static std::size_t s_slot_size = 0;
++static FILE* s_ctrl = nullptr;
++
++struct alignas(64) GifRingHeader
++{
++	std::atomic<std::uint64_t> write{0};
++	std::atomic<std::uint64_t> read{0};
++	std::uint64_t capacity{0};
++	std::uint64_t reserved[5]{};
++};
++static GifRingHeader* s_gif = nullptr;
++static u8* s_gif_data = nullptr;
++static std::uint64_t s_gif_pos = 0;
++static std::uint64_t s_gif_seq = 0;
++static std::uint64_t s_snap_seq = 0;
++static u32 s_last_w = 0, s_last_h = 0, s_last_slot = 0;
++
+ // -gspin. The CPU set the GS thread was asked to run on, exactly as it was typed, and
+ // the set it turned out to be on once the pin was applied. Both travel to the stats
+ // JSON because a measurement of GS-thread CPU time is only comparable between runs if
+@@ -560,6 +587,10 @@
+ bool GSRunner::InitializeConfig()
+ {
+ 	EmuFolders::SetAppRoot();
++	// Android helper launched from the app: the executable lives in the
++	// read-only native library directory, resources are in app storage.
++	if (const char* app_root = std::getenv("PS2_GS_APP_ROOT"); app_root && *app_root)
++		EmuFolders::AppRoot = app_root;
+ 	if (!EmuFolders::SetResourcesDirectory())
+ 	{
+ 		EarlyError("resources directory '{}' is missing (looked for it under the application root '{}'). "
+@@ -1386,7 +1417,76 @@
+ #define CHECK_ARG(str) !std::strcmp(argv[i], str)
+ #define CHECK_ARG_PARAM(str) (!std::strcmp(argv[i], str) && (((i + 1) < argc) ? true : ((missing_param = (str)), false)))
+ 
+-			if (CHECK_ARG("-help"))
++			if (CHECK_ARG("-serve"))
++			{
++				s_serve = true;
++				s_use_window = false;
++				continue;
++			}
++			else if (CHECK_ARG_PARAM("-coreopt"))
++			{
++				const std::string_view kv(argv[++i]);
++				const std::string_view::size_type eq = kv.find('=');
++				if (eq == std::string_view::npos)
++				{
++					ArgError("Bad -coreopt '{}' (expected name=value)", kv);
++					return false;
++				}
++				s_settings_interface.SetStringValue("EmuCore", std::string(kv.substr(0, eq)).c_str(),
++					std::string(kv.substr(eq + 1)).c_str());
++				continue;
++			}
++			else if (CHECK_ARG_PARAM("-gsopt"))
++			{
++				const std::string_view kv(argv[++i]);
++				const std::string_view::size_type eq = kv.find('=');
++				if (eq == std::string_view::npos)
++				{
++					ArgError("Bad -gsopt '{}' (expected name=value)", kv);
++					return false;
++				}
++				s_settings_interface.SetStringValue("EmuCore/GS", std::string(kv.substr(0, eq)).c_str(),
++					std::string(kv.substr(eq + 1)).c_str());
++				continue;
++			}
++			else if (CHECK_ARG_PARAM("-filter"))
++			{
++				s_settings_interface.SetIntValue("EmuCore/GS", "filter", std::atoi(argv[++i]));
++				continue;
++			}
++			else if (CHECK_ARG_PARAM("-aniso"))
++			{
++				s_settings_interface.SetIntValue("EmuCore/GS", "MaxAnisotropy", std::atoi(argv[++i]));
++				continue;
++			}
++			else if (CHECK_ARG_PARAM("-aspect"))
++			{
++				const char* a = argv[++i];
++				const char* name = nullptr;
++				if (StringUtil::Strcasecmp(a, "4:3") == 0)
++				{
++					s_aspect_override = 2; // R4_3
++					name = "4:3";
++				}
++				else if (StringUtil::Strcasecmp(a, "16:9") == 0)
++				{
++					s_aspect_override = 3; // R16_9
++					name = "16:9";
++				}
++				else if (StringUtil::Strcasecmp(a, "stretch") == 0)
++				{
++					s_aspect_override = 0; // Stretch
++					name = "Stretch";
++				}
++				else
++				{
++					ArgError("Unknown aspect '{}'", a);
++					return false;
++				}
++				s_settings_interface.SetStringValue("EmuCore/GS", "AspectRatio", name);
++				continue;
++			}
++			else if (CHECK_ARG("-help"))
+ 			{
+ 				PrintCommandLineHelp(argv[0]);
+ 				return false;
+@@ -2306,7 +2406,7 @@
+ 		params.filename += argv[i];
+ 	}
+ 
+-	if (params.filename.empty())
++	if (params.filename.empty() && !s_serve)
+ 	{
+ 		ArgError("no GS dump filename was given.");
+ 		return false;
+@@ -2325,7 +2425,7 @@
+ 		}
+ 	}
+ 
+-	if (!VMManager::IsGSDumpFileName(params.filename))
++	if (!params.filename.empty() && !VMManager::IsGSDumpFileName(params.filename))
+ 	{
+ 		ArgError("'{}' is not a GS dump (expected .gs, .gs.xz or .gs.zst).", params.filename);
+ 		return false;
+@@ -2930,6 +3030,360 @@
+ 	Console.WriteLn(fmt::format("GS back thread placed on CPU(s) {} (-gsbackpin)", FormatCpuMask(mask)));
+ }
+ 
++
++// ---- GSdx serve mode -------------------------------------------------------
++static bool WriteSyntheticSeed(const std::string& path)
++{
++	constexpr u32 state_size = 8u << 20;
++	std::FILE* f = std::fopen(path.c_str(), "wb");
++	if (!f)
++		return false;
++	const u32 magic = 0xFFFFFFFFu;
++	const u32 header_size = 36u;
++	const u32 header[9] = {0u, state_size, 36u, 0u, 0u, 0u, 0u, 0u, 0u};
++	std::fwrite(&magic, 4, 1, f);
++	std::fwrite(&header_size, 4, 1, f);
++	std::fwrite(header, 4, 9, f);
++	std::vector<std::uint8_t> zeros(1u << 20);
++	u32 left = state_size;
++	while (left)
++	{
++		const u32 n = std::min<u32>(left, static_cast<u32>(zeros.size()));
++		std::fwrite(zeros.data(), 1, n, f);
++		left -= n;
++	}
++	left = 8192;
++	while (left)
++	{
++		const u32 n = std::min<u32>(left, static_cast<u32>(zeros.size()));
++		std::fwrite(zeros.data(), 1, n, f);
++		left -= n;
++	}
++	const std::uint8_t vsync[2] = {1, 0};
++	std::fwrite(vsync, 1, 2, f);
++	std::fclose(f);
++	return true;
++}
++
++static void MapSharedFrameBuffer()
++{
++	const char* fd_str = std::getenv("PS2_GS_SHM_FD");
++	const char* size_str = std::getenv("PS2_GS_SHM_SIZE");
++	if (!fd_str || !size_str)
++		return;
++	const int fd = std::atoi(fd_str);
++	const std::size_t size = static_cast<std::size_t>(std::strtoull(size_str, nullptr, 10));
++	if (fd < 0 || size == 0)
++		return;
++	void* p = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++	if (p == MAP_FAILED)
++	{
++		Console.Error("Failed to map the shared frame buffer.");
++		return;
++	}
++	s_shm = static_cast<u8*>(p);
++	s_shm_size = size;
++	s_slot_size = size / 2;
++	Console.WriteLn("Shared frame buffer: %zu MB", size >> 20);
++}
++
++static void MapGifRing()
++{
++	const char* fd_s = std::getenv("PS2_GS_GIF_FD");
++	const char* size_s = std::getenv("PS2_GS_GIF_SIZE");
++	if (!fd_s || !size_s)
++		return;
++	const int fd = std::atoi(fd_s);
++	const std::size_t size = static_cast<std::size_t>(std::strtoull(size_s, nullptr, 10));
++	if (fd < 0 || size <= 4096)
++		return;
++	void* p = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++	if (p == MAP_FAILED)
++	{
++		Console.Error("Failed to map the shared GIF ring.");
++		return;
++	}
++	s_gif = static_cast<GifRingHeader*>(p);
++	s_gif_data = static_cast<u8*>(p) + 4096;
++	Console.WriteLn("Shared GIF ring: %zu MB", (size - 4096) >> 20);
++}
++
++static bool WriteAllFd(int fd, const void* data, std::size_t size)
++{
++	const u8* p = static_cast<const u8*>(data);
++	while (size > 0)
++	{
++		const ssize_t n = ::write(fd, p, size);
++		if (n < 0)
++		{
++			if (errno == EINTR)
++				continue;
++			return false;
++		}
++		p += n;
++		size -= static_cast<std::size_t>(n);
++	}
++	return true;
++}
++
++static void ServeLoop()
++{
++	const int out_fd = std::getenv("PS2_GS_FRAME_FD") ? std::atoi(std::getenv("PS2_GS_FRAME_FD")) : 3;
++	const int ctrl_fd = std::getenv("PS2_GS_CTRL_FD") ? std::atoi(std::getenv("PS2_GS_CTRL_FD")) : -1;
++	auto out = static_cast<FILE*>(nullptr);
++	(void)out;
++	if (std::getenv("PS2_GS_DEBUG"))
++		std::fprintf(stderr, "[gsdx-backend] serve loop ready\n");
++
++	for (;;)
++	{
++		std::uint32_t hdr[4];
++		if (std::fread(hdr, sizeof(std::uint32_t), 4, stdin) != 4)
++			break;
++		const std::uint32_t cmd = hdr[0], a = hdr[1], b = hdr[2], c = hdr[3];
++		if (cmd == 0)
++			break;
++		if (cmd == 1)
++		{
++			++s_gif_seq;
++			const std::uint32_t size = b;
++			if (size == 0 || size > (32u << 20) || (size & 15u) != 0)
++				break;
++			const bool atomic = (a & 0x100u) != 0;
++			const std::uint32_t path = a & 0xFFu;
++			if (s_gif && s_gif_data)
++			{
++				const std::uint64_t cap = s_gif->capacity;
++				const std::uint64_t start = s_gif_pos + c;
++				s_gif_pos = start + size;
++				const std::uint64_t published = s_gif->write.load(std::memory_order_acquire);
++				if (!cap || size > cap || (start % cap) + size > cap || start + size > published)
++				{
++					std::fprintf(stderr, "[gsdx] gif ring mismatch path=%u start=%llu size=%u cap=%llu pos=%llu write=%llu read=%llu\n",
++						a, static_cast<unsigned long long>(start), size,
++						static_cast<unsigned long long>(cap), static_cast<unsigned long long>(s_gif_pos),
++						static_cast<unsigned long long>(published),
++						static_cast<unsigned long long>(s_gif->read.load()));
++					break;
++				}
++				u8* ptr = s_gif_data + (start % cap);
++				MTGS::RunOnGSThread([atomic, path, size, ptr, start]() {
++					if (atomic)
++						GSgifTransferAtomic(ptr, size / 16u);
++					else if (path == 2)
++						GSgifTransfer2(const_cast<u8*>(ptr), size / 16u);
++					else if (path == 3)
++						GSgifTransfer3(const_cast<u8*>(ptr), size / 16u);
++					else
++						GSgifTransfer(ptr, size / 16u);
++					s_gif->read.store(start + size, std::memory_order_release);
++				});
++			}
++			else
++			{
++				std::vector<std::uint32_t> data((size + 3u) / 4u);
++				if (std::fread(data.data(), 1, size, stdin) != size)
++					break;
++				MTGS::RunOnGSThread([atomic, path, size, data = std::move(data)]() mutable {
++					const u8* ptr = reinterpret_cast<const u8*>(data.data());
++					if (atomic)
++						GSgifTransferAtomic(ptr, size / 16u);
++					else if (path == 2)
++						GSgifTransfer2(const_cast<u8*>(ptr), size / 16u);
++					else if (path == 3)
++						GSgifTransfer3(const_cast<u8*>(ptr), size / 16u);
++					else
++						GSgifTransfer(ptr, size / 16u);
++				});
++			}
++		}
++		else if (cmd == 2)
++		{
++			u32 csr = GSCSRr;
++			if (a & 1u)
++				csr |= 0x2000u;
++			else
++				csr &= ~0x2000u;
++			GSCSRr = csr;
++			MTGS::PostVsyncStart(true);
++		}
++		else if (cmd == 3)
++		{
++			const std::uint32_t slot = c & 1u;
++			const bool force = (c & 2u) != 0u;
++			if (a != s_last_w || b != s_last_h)
++				s_last_w = 0;
++			if (!force && s_last_w && s_gif_seq == s_snap_seq)
++			{
++				const std::uint32_t dims[4] = {s_last_w, s_last_h, s_last_slot, 0};
++				WriteAllFd(out_fd, dims, sizeof(dims));
++				continue;
++			}
++			if (s_aspect_override >= 0)
++				EmuConfig.CurrentAspectRatio = static_cast<AspectRatioType>(s_aspect_override);
++			u32 w = 0, h = 0;
++			std::vector<u32> pixels;
++			const bool snap_ok = MTGS::SaveMemorySnapshot(a, b, true, true, &w, &h, &pixels) && w && h;
++			if (!snap_ok)
++			{
++				const std::uint32_t none[4] = {0, 0, slot, 1};
++				WriteAllFd(out_fd, none, sizeof(none));
++				continue;
++			}
++			const std::uint32_t dims[4] = {w, h, slot, 1};
++			const std::size_t bytes = pixels.size() * sizeof(std::uint32_t);
++			if (s_shm && s_slot_size && bytes <= s_slot_size)
++			{
++				std::memcpy(s_shm + static_cast<std::size_t>(slot) * s_slot_size, pixels.data(), bytes);
++				WriteAllFd(out_fd, dims, sizeof(dims));
++			}
++			else
++			{
++				WriteAllFd(out_fd, dims, sizeof(dims));
++				WriteAllFd(out_fd, pixels.data(), pixels.size() * sizeof(std::uint32_t));
++			}
++			s_last_w = w;
++			s_last_h = h;
++			s_last_slot = slot;
++			s_snap_seq = s_gif_seq;
++		}
++		else if (cmd == 4)
++		{
++			const u64 value = static_cast<u64>(b) | (static_cast<u64>(c) << 32);
++			const u32 offset = a & 0x1FF8u;
++			if (offset < 0x1000)
++				s_last_w = 0;
++			if (offset == 0x1000)
++			{
++				u32 csr = GSCSRr & ~(static_cast<u32>(value) & 0x1Fu);
++				if (static_cast<u32>(value) & 0x200u)
++					csr = 0x551B4000u;
++				std::memcpy(g_RealGSMem + 0x1000, &csr, 4);
++			}
++			else if (offset == 0x1010)
++			{
++				std::memcpy(g_RealGSMem + 0x1010, &value, 4);
++			}
++			else
++			{
++				std::memcpy(g_RealGSMem + offset, &value, 8);
++			}
++		}
++		else if (cmd == 5)
++		{
++			s_last_w = 0;
++			MTGS::RunOnGSThread([]() { GSreset(true); });
++		}
++		else if (cmd == 6)
++		{
++			s_last_w = 0;
++			MTGS::RunOnGSThread([]() { GSgifSoftReset(7); });
++		}
++		else if (cmd == 7)
++		{
++			s_last_w = 0;
++			const std::uint32_t size = a;
++			if (size != (4u << 20))
++				break;
++			std::vector<std::uint8_t> vram(size);
++			if (std::fread(vram.data(), 1, size, stdin) != size)
++				break;
++			MTGS::RunOnGSThread([vram = std::move(vram)]() {
++				std::memcpy(g_gs_renderer->m_mem.vm8(), vram.data(), vram.size());
++			});
++		}
++		else if (cmd == 9)
++		{
++			s_last_w = 0;
++			EmuConfig.GS.UpscaleMultiplier = static_cast<float>(a);
++			if (a >= 6)
++			{
++				EmuConfig.GS.ManualUserHacks = true;
++				EmuConfig.GS.UserHacks_NativeScaling = GSNativeScaling::NormalUpscaled;
++			}
++			else
++			{
++				EmuConfig.GS.UserHacks_NativeScaling = GSNativeScaling::Off;
++			}
++			MTGS::ApplySettings();
++		}
++		else if (cmd == 10)
++		{
++			s_last_w = 0;
++			EmuConfig.GS.TextureFiltering = static_cast<BiFiltering>(a & 3u);
++			EmuConfig.GS.MaxAnisotropy = static_cast<u8>(std::min<std::uint32_t>(b, 16u));
++			MTGS::ApplySettings();
++		}
++		else if (cmd == 11)
++		{
++			// Direct host->local image upload for the recomp's FMV reassembly.
++			const std::uint32_t dbp = a & 0x3FFFu;
++			const std::uint32_t dbw = (a >> 16) & 0x3Fu;
++			const std::uint32_t w = b & 0xFFFFu;
++			const std::uint32_t h = (b >> 16) & 0xFFFFu;
++			const std::uint32_t bytes = w * h * 4u;
++			if (!w || !h || bytes > (4u << 20))
++				break;
++			auto write_image = [dbp, dbw, w, h](const std::uint8_t* src, std::uint32_t len) {
++				GIFRegBITBLTBUF blit = {};
++				blit.DBP = static_cast<u32>(dbp);
++				blit.DBW = static_cast<u32>(dbw);
++				blit.DPSM = PSMCT32;
++				g_gs_renderer->WriteLocalImage(blit, 0, 0, w, h, src, static_cast<int>(len));
++			};
++			if (s_gif && s_gif_data)
++			{
++				const std::uint64_t cap = s_gif->capacity;
++				const std::uint64_t start = s_gif_pos + c;
++				s_gif_pos = start + bytes;
++				const std::uint64_t published = s_gif->write.load(std::memory_order_acquire);
++				if (!cap || bytes > cap || (start % cap) + bytes > cap || start + bytes > published)
++					break;
++				u8* ptr = s_gif_data + (start % cap);
++				MTGS::RunOnGSThread([ptr, bytes, write_image, start]() mutable {
++					write_image(ptr, bytes);
++					s_gif->read.store(start + bytes, std::memory_order_release);
++				});
++			}
++			else
++			{
++				std::vector<std::uint8_t> img(bytes);
++				if (std::fread(img.data(), 1, bytes, stdin) != bytes)
++					break;
++				MTGS::RunOnGSThread([img = std::move(img), bytes, write_image]() mutable {
++					write_image(img.data(), bytes);
++				});
++			}
++		}
++		else if (cmd == 12)
++		{
++			const bool on = a != 0;
++			const std::uint32_t dbp = b & 0x3FFFu;
++			MTGS::RunOnGSThread([on, dbp]() { g_gs_renderer->SetFMVSuppression(on, dbp); });
++		}
++		else if (cmd == 13)
++		{
++			MTGS::RunOnGSThread([]() {
++				g_gs_renderer->SetFMVSuppression(false, 0);
++				g_gs_renderer->PurgeFMVImage();
++			});
++		}
++		else if (cmd == 16)
++		{
++			MTGS::RunOnGSThread([]() { g_gs_device->ClearCurrent(); });
++		}
++		else if (cmd == 8)
++		{
++			std::vector<std::uint8_t> vram(4u << 20);
++			MTGS::RunOnGSThread([&vram]() {
++				std::memcpy(vram.data(), g_gs_renderer->m_mem.vm8(), vram.size());
++			});
++			MTGS::WaitGS(false);
++			WriteAllFd(ctrl_fd >= 0 ? ctrl_fd : out_fd, vram.data(), vram.size());
++		}
++	}
++}
++
+ static void CPUThreadMain(VMBootParameters* params, std::atomic<int>* ret)
+ {
+ 	ret->store(EXIT_FAILURE);
+@@ -2974,6 +3428,16 @@
+ 			}
+ 			while (VMManager::GetState() == VMState::Running)
+ 				VMManager::Execute();
++			if (s_serve)
++			{
++				ServeLoop();
++				// In serve mode the VM already finished its synthetic seed and
++				// the GS was driven outside the VM lifecycle; the normal
++				// shutdown path crashes in VMManager::Shutdown. The parent
++				// closed the protocol pipes, so exit cleanly here.
++				std::fflush(nullptr);
++				std::_Exit(0);
++			}
+ 			// Before Shutdown: the last rungs are still queued on the GS thread, and
+ 			// Finish drains them. After teardown there is no local memory to read.
+ 			GSLadder::Finish();
+@@ -3026,6 +3490,23 @@
+ 	if (!GSRunner::ParseCommandLineArgs(argc, argv, params))
+ 		return EXIT_FAILURE;
+ 
++	if (s_serve)
++	{
++		MapSharedFrameBuffer();
++		MapGifRing();
++		if (params.filename.empty())
++		{
++			FileSystem::CreateDirectoryPath(EmuFolders::DataRoot.c_str(), true);
++			const std::string seed = Path::Combine(EmuFolders::DataRoot, "gsdx-synthetic-seed.gs");
++			if (!WriteSyntheticSeed(seed))
++			{
++				EarlyError("Failed to write the synthetic GS seed.");
++				return EXIT_FAILURE;
++			}
++			params.filename = seed;
++		}
++	}
++
+ 	// Emitting a console replay payload needs no VM, no GS device and no window: the
+ 	// dump already carries the freeze and the packet stream, so this is a transform on
+ 	// the file. Do it here and leave, before anything expensive is stood up.
+--- a/pcsx2/GS/GS.cpp
++++ b/pcsx2/GS/GS.cpp
+@@ -742,6 +742,11 @@
+ 	GSParseTarget()->Transfer<3>(mem, size);
+ }
+ 
++void GSgifTransferAtomic(const u8* mem, u32 size)
++{
++	GSParseTarget()->TransferAtomic(mem, size);
++}
++
+ void GSgifTransfer1(u8* mem, u32 addr)
+ {
+ 	GSParseTarget()->Transfer<0>(const_cast<u8*>(mem) + addr, (0x4000 - addr) / 16);
+--- a/pcsx2/GS/GS.h
++++ b/pcsx2/GS/GS.h
+@@ -77,6 +77,9 @@
+ void GSInitAndReadFIFO(u8* mem, u32 size);
+ void GSReadLocalMemoryUnsync(u8* mem, u32 qwc, u64 BITBLITBUF, u64 TRXPOS, u64 TRXREG);
+ void GSgifTransfer(const u8* mem, u32 size);
++// Self-contained packet (recomp synthetic draw) that must not disturb the
++// game's in-flight GIF path state.
++void GSgifTransferAtomic(const u8* mem, u32 size);
+ void GSgifTransfer1(u8* mem, u32 addr);
+ void GSgifTransfer2(u8* mem, u32 size);
+ void GSgifTransfer3(u8* mem, u32 size);
+--- a/pcsx2/GS/GSState.cpp
++++ b/pcsx2/GS/GSState.cpp
+@@ -3122,7 +3122,18 @@
+ 	if (PRIM->PRIM != m_kick_published_prim)
+ 		UpdateVertexKick();
+ 
+-	pxAssert(m_index->tail == 0 || m_index->buff[m_index->tail - 1] + 1 == m_vertex->next);
++	// A GIF path can switch in the middle of a primitive at a recomp scene
++	// transition. Drop the partial primitive instead of merging vertices into a
++	// stale one (and aborting debug builds).
++	if (m_index->tail > 0 && m_index->buff[m_index->tail - 1] + 1 != m_vertex->next)
++	{
++		if (std::getenv("PS2_GS_DEBUG"))
++			std::fprintf(stderr, "[gsdx-prim] stale primitive: index_tail=%u last=%u vertex_next=%u prim=%u\n",
++				static_cast<unsigned>(m_index->tail), static_cast<unsigned>(m_index->buff[m_index->tail - 1]),
++				static_cast<unsigned>(m_vertex->next), static_cast<unsigned>(m_env.PRIM.PRIM));
++		m_index->tail = 0;
++		m_vertex->xy_tail = 0;
++	}
+ 
+ 	if (m_index->tail == 0)
+ 		m_vertex->next = 0;
+@@ -3479,6 +3490,21 @@
+ {
+ 	m_env.SCANMSK = r->SCANMSK;
+ 
++	// The recomp's GS state does not clear SCANMSK between frames; the hardware
++	// renders it as an absolute line-parity discard, leaving persistent comb
++	// lines on one parity. Draw every line (matches the recomp reference).
++	if (m_env.SCANMSK.MSK != 0 && !std::getenv("PS2_GS_HONOR_SCANMSK"))
++	{
++		static bool logged = false;
++		if (!logged)
++		{
++			logged = true;
++			std::fprintf(stderr, "[gsdx-scanmsk] ignoring MSK=%u (raw=%016llX)\n",
++				static_cast<unsigned>(m_env.SCANMSK.MSK), static_cast<unsigned long long>(r->U64));
++		}
++		m_env.SCANMSK.MSK = 0;
++	}
++
+ 	if (m_env.SCANMSK.MSK & 2)
+ 		m_scanmask_used = 2;
+ 
+@@ -4012,13 +4038,19 @@
+ 
+ 	const GSLocalMemory::writeImage wi = GSLocalMemory::m_psm[rec.env_blit.DPSM].wi;
+ 
++	// The recomp reassembles the FMV into its own scratch and draws it on top;
++	// drop the game's strip uploads to the suppressed page while active.
++	const bool fmv_suppress_write = m_fmv_suppress && rec.blit.DBP == m_fmv_suppress_bp &&
++		rec.blit.DBW == 1 && rec.blit.DPSM == PSMCT32 && rec.reg.RRW <= 16 && rec.reg.RRH <= 16;
++
+ 	// wi advances the cursor and takes mutable register refs.
+ 	GIFRegBITBLTBUF blit = rec.blit;
+ 	GIFRegTRXPOS pos = rec.pos;
+ 	GIFRegTRXREG reg = rec.reg;
+ 	const int async_start_x = m_exec_tr_x;
+ 	const int async_start_y = m_exec_tr_y;
+-	wi(m_mem, m_exec_tr_x, m_exec_tr_y, rec.payload, rec.len, blit, pos, reg);
++	if (!fmv_suppress_write)
++		wi(m_mem, m_exec_tr_x, m_exec_tr_y, rec.payload, rec.len, blit, pos, reg);
+ 
+ 	// The whole rectangle, not the shrunk `r`: a slice after the first starts below the top of the rectangle.
+ 	// The writers take the address from rec.blit but, in some paths, the swizzle from rec.env_blit.DPSM, so if the
+@@ -4037,7 +4069,8 @@
+ 		int async_x = async_start_x;
+ 		int async_y = async_start_y;
+ 		const std::lock_guard lock(m_async_readback_mutex);
+-		wi(*m_async_readback_mem, async_x, async_y, rec.payload, rec.len, async_blit, async_pos, async_reg);
++		if (!fmv_suppress_write)
++			wi(*m_async_readback_mem, async_x, async_y, rec.payload, rec.len, async_blit, async_pos, async_reg);
+ 		MarkAsyncReadbackPagesWritten(
+ 			m_async_readback_mem->GetOffset(rec.blit.DBP, rec.blit.DBW, rec.blit.DPSM), r);
+ 	}
+@@ -4479,7 +4512,10 @@
+ 	}
+ 
+ 	// Skip draw if Z test is enabled, but set to fail all pixels.
+-	const bool skip_draw = (m_context->TEST.ZTE && m_context->TEST.ZTST == ZTST_NEVER);
++	// Also skip the game's FMV strip sprites while the recomp's synthetic full
++	// frame draw covers them.
++	const bool skip_draw = (m_context->TEST.ZTE && m_context->TEST.ZTST == ZTST_NEVER) ||
++		IsSuppressedFMVStripDraw();
+ 	m_quad_check_valid = false;
+ 	m_quad_check_valid_shuffle = false;
+ 	m_drawlist.clear();
+@@ -5274,6 +5310,97 @@
+ {
+ }
+ 
++void GSState::WriteLocalImage(const GIFRegBITBLTBUF& blit, u32 sx, u32 sy, u32 w, u32 h, const u8* mem, int len)
++{
++	FlushWrite();
++	RotateTransferPayload();
++	m_env.BITBLTBUF = blit;
++	m_env.TRXPOS.U64 = 0;
++	m_env.TRXPOS.DSAX = sx & 0x7FFu;
++	m_env.TRXPOS.DSAY = sy & 0x7FFu;
++	m_env.TRXREG.U64 = 0;
++	m_env.TRXREG.RRW = w & 0xFFFu;
++	m_env.TRXREG.RRH = h & 0xFFFu;
++	m_env.TRXDIR.XDIR = 0;
++	m_tr.Init(m_env.TRXPOS, m_env.TRXREG, m_env.BITBLTBUF, true);
++	Write(mem, len);
++	m_fmv_image_bp = blit.DBP;
++	m_fmv_image_w = w;
++	m_fmv_image_h = h;
++}
++
++void GSState::PurgeFMVImage()
++{
++	if (!m_fmv_image_bp)
++		return;
++	GIFRegBITBLTBUF blit = {};
++	blit.DBP = m_fmv_image_bp;
++	blit.DBW = 8;
++	blit.DPSM = PSMCT32;
++	InvalidateVideoMem(blit, GSVector4i(0, 0, static_cast<int>(m_fmv_image_w), static_cast<int>(m_fmv_image_h)));
++}
++
++void GSState::SetFMVSuppression(bool on, u32 dbp)
++{
++	m_fmv_suppress = on;
++	if (on)
++		m_fmv_suppress_bp = dbp & 0x3FFFu;
++}
++
++bool GSState::IsSuppressedFMVStripDraw() const
++{
++	if (!m_fmv_suppress || !PRIM->TME || PRIM->PRIM != GS_SPRITE)
++		return false;
++	const GIFRegTEX0& t = m_context->TEX0;
++	return t.TBP0 == m_fmv_suppress_bp && t.TBW == 1 && t.PSM == PSMCT32 && t.TW == 6 && t.TH == 9;
++}
++
++void GSState::TransferAtomic(const u8* mem, u32 size)
++{
++	// The synthetic FMV sprite is submitted between the game's packets. Finish
++	// the game's pending draw, then process the packet on a clean GIF path and
++	// in dedicated vertex/index buffers so the game's in-flight path state is
++	// not disturbed.
++	Flush(GSFlushReason::GSTRANSFER);
++
++	GIFPath saved_path = m_path[3];
++	const float saved_q = m_q;
++	GSVertexBuff* saved_vertex = m_vertex;
++	GSIndexBuff* saved_index = m_index;
++
++	GSVertexBuff vtemp = {};
++	GSIndexBuff itemp = {};
++	const u32 alloc_max = 64 + 3;
++	vtemp.buff = static_cast<GSVertex*>(_aligned_malloc(sizeof(GSVertex) * alloc_max, 32));
++	vtemp.buff_copy = static_cast<GSVertex*>(_aligned_malloc(sizeof(GSVertex) * alloc_max, 32));
++	vtemp.maxcount = alloc_max - 3;
++	vtemp.head = vtemp.tail = vtemp.next = 0;
++	vtemp.xy_tail = 0;
++	itemp.buff = static_cast<u16*>(_aligned_malloc(sizeof(u16) * alloc_max * 6, 32));
++	itemp.tail = 0;
++	if (!vtemp.buff || !vtemp.buff_copy || !itemp.buff)
++	{
++		_aligned_free(vtemp.buff);
++		_aligned_free(vtemp.buff_copy);
++		_aligned_free(itemp.buff);
++		return;
++	}
++
++	m_vertex = &vtemp;
++	m_index = &itemp;
++	m_path[3] = {};
++	Transfer<3>(mem, size);
++	FlushPrim();
++
++	m_path[3] = saved_path;
++	m_q = saved_q;
++	m_vertex = saved_vertex;
++	m_index = saved_index;
++	_aligned_free(vtemp.buff);
++	_aligned_free(vtemp.buff_copy);
++	_aligned_free(itemp.buff);
++}
++
+ template void GSState::Transfer<0>(const u8* mem, u32 size);
+ template void GSState::Transfer<1>(const u8* mem, u32 size);
+ template void GSState::Transfer<2>(const u8* mem, u32 size);
+--- a/pcsx2/GS/GSState.h
++++ b/pcsx2/GS/GSState.h
+@@ -867,6 +867,18 @@
+ 	virtual void Reset(bool hardware_reset);
+ 	virtual void UpdateSettings(const Pcsx2Config::GSOptions& old_config);
+ 
++	// Recomp GSdx backend helpers: FMV strip reassembly (see gsdx_ipc.cpp).
++	bool m_fmv_suppress = false;
++	u32 m_fmv_suppress_bp = 0;
++	u32 m_fmv_image_bp = 0;
++	u32 m_fmv_image_w = 0;
++	u32 m_fmv_image_h = 0;
++	bool IsSuppressedFMVStripDraw() const;
++	void WriteLocalImage(const GIFRegBITBLTBUF& blit, u32 sx, u32 sy, u32 w, u32 h, const u8* mem, int len);
++	void SetFMVSuppression(bool on, u32 dbp);
++	void TransferAtomic(const u8* mem, u32 size);
++	void PurgeFMVImage();
++
+ 	void ResetDrawBuffers();
+ 	void ResetDrawBufferIdx();
+ 	void FlushBuffers(bool flush_base_only = false, bool use_flush_reason = false, GSFlushReason flush_reason = GSFlushReason::CONTEXTCHANGE);
+--- a/pcsx2/GS/Renderers/Common/GSRenderer.cpp
++++ b/pcsx2/GS/Renderers/Common/GSRenderer.cpp
+@@ -1874,35 +1874,45 @@
+ 	const u32 image_width = crop_borders ? draw_width : std::max(draw_width, window_width);
+ 	const u32 image_height = crop_borders ? draw_height : std::max(draw_height, window_height);
+ 
+-	// We're not expecting screenshots to be fast, so just allocate a download texture on demand.
+-	GSTexture* rt = g_gs_device->CreateRenderTarget(draw_width, draw_height, GSTexture::Format::Color, false);
+-	if (rt)
++	// The GSdx backend calls this every present, so keep the intermediate
++	// render target and the download texture instead of recreating them.
++	static GSTexture* s_snapshot_rt = nullptr;
++	static std::unique_ptr<GSDownloadTexture> s_snapshot_dl;
++	static GSDevice* s_snapshot_device = nullptr;
++	static u32 s_snapshot_width = 0, s_snapshot_height = 0;
++	if (s_snapshot_device != g_gs_device.get() || s_snapshot_width != draw_width || s_snapshot_height != draw_height)
+ 	{
+-		std::unique_ptr<GSDownloadTexture> dl(g_gs_device->CreateDownloadTexture(draw_width, draw_height, GSTexture::Format::Color));
+-		if (dl)
++		if (s_snapshot_rt && s_snapshot_device == g_gs_device.get())
++			g_gs_device->Recycle(s_snapshot_rt);
++		s_snapshot_rt = nullptr;
++		s_snapshot_dl.reset();
++		s_snapshot_device = g_gs_device.get();
++		s_snapshot_width = draw_width;
++		s_snapshot_height = draw_height;
++		s_snapshot_rt = g_gs_device->CreateRenderTarget(draw_width, draw_height, GSTexture::Format::Color, false);
++		if (s_snapshot_rt)
++			s_snapshot_dl = g_gs_device->CreateDownloadTexture(draw_width, draw_height, GSTexture::Format::Color);
++	}
++	GSTexture* rt = s_snapshot_rt;
++	if (rt && s_snapshot_dl)
++	{
++		const GSVector4i rc(0, 0, draw_width, draw_height);
++		g_gs_device->StretchRect(current, src_uv, rt, GSVector4(rc), ShaderConvert::TRANSPARENCY_FILTER, Biln);
++		s_snapshot_dl->CopyFromTexture(rc, rt, rc, 0);
++		s_snapshot_dl->Flush();
++		if (s_snapshot_dl->Map(rc))
+ 		{
+-			const GSVector4i rc(0, 0, draw_width, draw_height);
+-			g_gs_device->StretchRect(current, src_uv, rt, GSVector4(rc), ShaderConvert::TRANSPARENCY_FILTER, Biln);
+-			dl->CopyFromTexture(rc, rt, rc, 0);
+-			dl->Flush();
+-
+-			if (dl->Map(rc))
+-			{
+-				const u32 pad_x = (image_width - draw_width) / 2;
+-				const u32 pad_y = (image_height - draw_height) / 2;
+-				pixels->clear();
+-				pixels->resize(image_width * image_height, 0);
+-				*width = image_width;
+-				*height = image_height;
+-				StringUtil::StrideMemCpy(pixels->data() + pad_y * image_width + pad_x, image_width * sizeof(u32), dl->GetMapPointer(),
+-					dl->GetMapPitch(), draw_width * sizeof(u32), draw_height);
+-
+-				g_gs_device->Recycle(rt);
+-				return true;
+-			}
++			const u32 pad_x = (image_width - draw_width) / 2;
++			const u32 pad_y = (image_height - draw_height) / 2;
++			pixels->clear();
++			pixels->resize(image_width * image_height, 0);
++			*width = image_width;
++			*height = image_height;
++			StringUtil::StrideMemCpy(pixels->data() + pad_y * image_width + pad_x, image_width * sizeof(u32), s_snapshot_dl->GetMapPointer(),
++				s_snapshot_dl->GetMapPitch(), draw_width * sizeof(u32), draw_height);
++			s_snapshot_dl->Unmap();
++			return true;
+ 		}
+-
+-		g_gs_device->Recycle(rt);
+ 	}
+ 
+ 	*width = 0;
+--- a/pcsx2/Placement/PlacementApplier.cpp
++++ b/pcsx2/Placement/PlacementApplier.cpp
+@@ -17,6 +17,7 @@
+ 
+ #include <algorithm>
+ #include <atomic>
++#include <cstdlib>
+ #include <bit>
+ #include <mutex>
+ #include <unordered_map>
+@@ -341,6 +342,12 @@
+ 
+ 	void Activate()
+ 	{
++		// The recomp's Android GSdx helper is a serve process spawned by the app:
++		// its automatic placement can mis-probe the app-restricted cpuset and pin
++		// the GS thread to the little cores (~15 fps). Leave scheduling to the OS
++		// when the host asks for it.
++		if (std::getenv("PS2_GS_DISABLE_PLACEMENT"))
++			return;
+ 		s_vu1_thread.store(EmuConfig.Speedhacks.vuThread, std::memory_order_release);
+ 		s_iop_threaded.store(IopThread::g_thread.Mode() == IopThreadMode::Threaded, std::memory_order_release);
+ 		std::unique_lock lock(s_mutex);
