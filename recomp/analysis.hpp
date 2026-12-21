@@ -25,4 +25,10 @@ struct Program {
 
 Program analyse(const Image &image, const std::vector<std::uint32_t> &extra_entries, const std::set<std::uint32_t> &dynamic = {});
 
+// Add dispatch entries for function-like boundaries inside already-translated
+// code: instructions after a return/jump delay slot and save-ra prologues that
+// follow a stack-frame setup. These are reached through computed jumps or
+// pointer tables that static CFG discovery cannot enumerate.
+void add_generic_entries(const Image &image, Program &program);
+
 }

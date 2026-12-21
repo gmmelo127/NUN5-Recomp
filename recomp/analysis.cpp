@@ -288,7 +288,32 @@ Program analyse(const Image &image, const std::vector<std::uint32_t> &extra_entr
         explorer.drain();
         if (!added) break;
     }
+    add_generic_entries(image, p);
     return p;
+}
+
+void add_generic_entries(const Image &image, Program &p) {
+    std::vector<std::uint32_t> add;
+    for (std::uint32_t pc = p.base + 4; pc + 4 <= p.end; pc += 4) {
+        if (!p.is_code(pc)) continue;
+        bool want = false;
+        if (pc >= p.base + 8) {
+            const std::uint32_t prev2 = image.word(pc - 8).value_or(0);
+            const std::uint32_t pop = prev2 >> 26;
+            if (pop == 0 && (prev2 & 63u) == 8u) want = true; // jr/jalr delay slot
+            if (pop == 2 || pop == 3) want = true;            // j / jal delay slot
+        }
+        if (!want && pc >= p.base + 4) {
+            const std::uint32_t w = image.word(pc).value_or(0);
+            const std::uint32_t op = w >> 26;
+            if ((op == 0x3Fu || op == 0x2Bu) && ((w >> 16) & 31u) == 31u && ((w >> 21) & 31u) == 29u) {
+                const std::uint32_t pp = image.word(pc - 4).value_or(0);
+                if ((pp & 0xFFFF8000u) == 0x27BD8000u || (pp & 0xFFFF8000u) == 0x67BD8000u) want = true;
+            }
+        }
+        if (want) add.push_back(pc);
+    }
+    for (std::uint32_t a : add) p.entries.insert(a);
 }
 
 }

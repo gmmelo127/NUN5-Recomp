@@ -1,11 +1,10 @@
 apply plugin: 'com.android.application'
 
-// The recompiler output and the dependencies stay outside this folder so the
-// public repository never carries game code or Android binaries.
+// Android always uses the generic on-device ARM64 recompiler: the APK never
+// carries precompiled game-derived C++/code, only the MIT recompiler+runtime
+// and the separate GPL GSdx service library.
 def env = System.getenv()
 def ps2Root = file('../..').absolutePath
-def gameGenerated = project.findProperty('PS2_GENERATED')
-        ?: (env.PS2_GENERATED ?: "${ps2Root}/generated/naruto")
 def wgpuDir = project.findProperty('PS2_WGPU_DIR')
         ?: (env.PS2_WGPU_DIR ?: "${ps2Root}/android/third_party/wgpu-native")
 def sdl2Dir = project.findProperty('SDL2_DIR')
@@ -20,13 +19,14 @@ android {
         applicationId "com.nun5.recomp"
         minSdk 29
         targetSdk 35
-        versionCode 1
-        versionName "0.2"
+        versionCode 2
+        versionName "0.3"
         externalNativeBuild {
             cmake {
-                arguments "-DPS2_GENERATED=${gameGenerated}",
+                arguments "-DPS2_GENERATED=",
                         "-DPS2_WGPU_DIR=${wgpuDir}",
                         "-DSDL2_DIR=${sdl2Dir}",
+                        "-DPS2_A64_RECOMP=ON",
                         "-DANDROID_STL=c++_static",
                         "-DPS2_NO_NATIVE=ON"
                 abiFilters 'arm64-v8a'

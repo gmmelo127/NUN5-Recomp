@@ -8,21 +8,21 @@ jogo: use sempre uma cópia legal da sua ISO (`SLES-55605`).
 
 | Forma | Para quem | Precisa compilar? | Onde obter |
 | --- | --- | --- | --- |
-| **Release pronta** | jogar no Windows/Linux | não instala compilador; o instalador gera o código do jogo uma vez | aba **Releases** no GitHub |
+| **Release pronta** | jogar no Windows/Linux/Android | não instala compilador; o instalador/app gera o código do jogo uma vez | aba **Releases** no GitHub |
 | **Toolchain portátil** | usar em outra pasta/aparelho ou diagnosticar | compila o jogo com o Zig/Python incluídos (Windows) | arquivo `.7z`/`.tar.xz` na aba Releases |
 | **Código-fonte** | desenvolver, Android ou builds customizadas | sim | este repositório |
 
 Links diretos da versão publicada:
 
 - Releases: <https://github.com/gmmelo127/NUN5-Recomp/releases>
-- Release 0.2: <https://github.com/gmmelo127/NUN5-Recomp/releases/tag/v0.2>
+- Release 0.3: <https://github.com/gmmelo127/NUN5-Recomp/releases/tag/v0.3>
 
 ## 1. Releases (jogar sem configurar ambiente)
 
 ### Windows 10/11 x64
 
-1. Baixe `naruto5-recomp-setup-0.2-win64.exe` (instalador) ou
-   `naruto5-recomp-toolchain-0.2-win64.7z` (portátil).
+1. Baixe `naruto5-recomp-setup-0.3-win64.exe` (instalador) ou
+   `naruto5-recomp-toolchain-0.3-win64.7z` (portátil).
 2. Para o instalador, execute-o e escolha a pasta de instalação e a ISO.
    Para o `.7z`, extraia em uma pasta e execute `instalar.bat`.
 3. Marque o patch NTSC/60 Hz se a sua ISO for PAL (`SLES-55605`).
@@ -40,12 +40,12 @@ Log principal: `games\naruto\last_run.log`. Guia detalhado:
 
 ### Linux x86_64
 
-1. Baixe `naruto5-recomp-toolchain-0.2-linux-x86_64.tar.xz`.
+1. Baixe `naruto5-recomp-toolchain-0.3-linux-x86_64.tar.xz`.
 2. Extraia e execute o instalador:
 
 ```bash
-tar -xJf naruto5-recomp-toolchain-0.2-linux-x86_64.tar.xz
-cd naruto5-recomp-toolchain-0.2-linux-x86_64
+tar -xJf naruto5-recomp-toolchain-0.3-linux-x86_64.tar.xz
+cd naruto5-recomp-toolchain-0.3-linux-x86_64
 ./instalar.sh "/caminho/para/Naruto5.iso"
 ./jogar.sh
 ```
@@ -70,18 +70,30 @@ sudo zypper install gcc-c++ cmake ninja python3 libvulkan1 Mesa-libvulkan1
 
 Guia detalhado e problemas comuns: [docs/linux.md](linux.md).
 
+### Android arm64
+
+1. Baixe `naruto5-recomp-0.3-android-arm64.apk` na release 0.3.
+2. Instale o APK (Android 10+ arm64) e abra **NUN Recomp**.
+3. Conceda o acesso aos arquivos e toque em **ADICIONAR ISO** para preparar o
+   jogo em `Documents/NUN Recomp` — a recompilação acontece no próprio
+   aparelho. Opcionalmente, adicione a ISO japonesa pelo menu para atualizar
+   apenas as animações CCS de 30 fps dos ultimate jutsus.
+4. O APK não contém ISO, ELF, código derivado do jogo nem save states; o
+   backend GSdx ARM64/Vulkan do ARMSX2 (`libgsrunner_direct.so`, GPL-3.0) roda
+   em processo separado `:gs`.
+
 ### Verificar integridade
 
-Na página da release há `SHA256SUMS-0.2`. Para conferir:
+Na página da release há `SHA256SUMS-0.3`. Para conferir:
 
 ```bash
 # Linux
-sha256sum -c SHA256SUMS-0.2
+sha256sum -c SHA256SUMS-0.3
 ```
 
 ```powershell
 # Windows PowerShell
-Get-FileHash .\naruto5-recomp-setup-0.2-win64.exe -Algorithm SHA256
+Get-FileHash .\naruto5-recomp-setup-0.3-win64.exe -Algorithm SHA256
 ```
 
 ## 2. Toolchain (pacote portátil)
@@ -145,10 +157,13 @@ como recompilar o backend GSdx, está em [docs/windows.md](windows.md).
 
 ### Android (arm64)
 
-O APK não é publicado como binário pronto; ele é gerado localmente. Requisitos:
-Android SDK (`platforms;android-35`, `build-tools;35.0.0`, `cmake;3.22.1`,
-`ndk;27.2.12479018`), JDK 17/21, SDL2 2.30.11, wgpu-native arm64 e o código do
-ARMSX2 para o backend GSdx (ou um `libgsrunner.so` próprio). Comandos:
+O APK da release 0.3 pode ser usado diretamente; para gerar o seu localmente,
+os requisitos são: Android SDK (`platforms;android-35`, `build-tools;35.0.0`,
+`cmake;3.22.1`, `ndk;27.2.12479018`), JDK 17/21, SDL2 2.30.11 e o código do
+ARMSX2 para o backend GSdx no processo `:gs`
+(`libgsrunner_direct.so`; sem wgpu-native). O build Android usa o
+recompilador ARM64 genérico no aparelho e não inclui `generated/naruto/`.
+Comandos:
 
 ```bash
 scripts/android/build_android_gsrunner.sh   # opcional, backend GSdx
@@ -173,9 +188,24 @@ ambiente: [docs/android.md](android.md).
 
 - O jogo grava `game_settings.ini`, `states/`, `games/naruto/last_run.log` e o
   memory card em `games/naruto/memcard.ps2` (ou em
-  `/sdcard/Android/data/com.nun5.recomp/files/` no Android).
-- No menu do jogo: **Recomp Settings** controla renderer (GSdx/WebGPU), API,
-  resolução, filtro, FPS e Retime.
+  `/sdcard/Documents/NUN Recomp/` no Android).
+- No Android, o app abre na lista de jogos e o menu nativo translúcido
+  **Recomp Settings** (engrenagem ao lado do nome do jogo na lista, ou ícone de
+  3 barras durante o jogo) controla resolução interna por classe de tela
+  (presets acima da tela são marcados “acima da tela”), proporção de tela
+  (`Auto`/`16:9`/`4:3`/`21:9`/`32:9`), filtro, anisotropia, FPS/Retime,
+  controles touch, overlay Completo/Compacto, importação de save do PS2
+  (Memory Card ou save state compatível), limpeza de cache do aparelho,
+  salvar/carregar estado e **Fechar jogo** (volta à lista sem fechar o app); o
+  jogo pausa enquanto o menu está aberto. No desktop controla
+  renderer/API/resolução.
+- No Android, a pasta pública **`Documents/NUN Recomp`** guarda os dados do
+  jogo. Sem jogo preparado, o launcher não mostra capa nem nome e oferece
+  **ADICIONAR ISO**: selecione a imagem `.iso` para preparar o jogo no próprio
+  aparelho, com barra de progresso e tela ligada (Android 10 pede permissão de
+  armazenamento; Android 11+ pede Acesso a todos os arquivos). Em
+  desenvolvimento, `scripts/android/install_android.sh`/adb também envia os
+  arquivos para essa pasta.
 - Para remover a build mantendo ISO, saves e memory card: `./desinstalar.sh`
   no Linux ou o desinstalador do instalador no Windows.
 

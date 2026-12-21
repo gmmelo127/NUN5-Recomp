@@ -206,7 +206,7 @@ index 8407de6..4a027b3 100644
  			VMManager::Shutdown(false);
  			ret->store(EXIT_SUCCESS);
  		}
-@@ -873,6 +993,559 @@ static void CPUThreadMain(VMBootParameters* params, std::atomic<int>* ret)
+@@ -873,6 +993,561 @@ static void CPUThreadMain(VMBootParameters* params, std::atomic<int>* ret)
  	GSRunner::StopPlatformMessagePump();
  }
  
@@ -619,7 +619,9 @@ index 8407de6..4a027b3 100644
 +			}
 +			else
 +			{
-+				EmuConfig.GS.UserHacks_NativeScaling = GSNativeScaling::Off;
++				// SLES-55605 GameDB post-effect fix (game stays at 2x-4x).
++				EmuConfig.GS.ManualUserHacks = true;
++				EmuConfig.GS.UserHacks_NativeScaling = GSNativeScaling::Aggressive;
 +			}
 +			std::fprintf(stderr, "[gsdx-backend] upscale -> %u native=%d\n", a,
 +				static_cast<int>(EmuConfig.GS.UserHacks_NativeScaling));

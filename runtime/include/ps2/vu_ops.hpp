@@ -24,10 +24,48 @@ namespace ps2 { std::uint64_t frame_count(); }
 
 namespace ps2::vu {
 
+constexpr std::uint32_t kVu1Qwords = 1024;
+constexpr std::uint32_t kStartCycle = 16;
+
+// XGKICK hands PATH1 an address in VU1 data memory and returns while PATH1
+// reads the packet: the tag first, then one quadword every two VU1 issue
+// cycles. VU1 keeps running and may store into the packet after the kick, so
+// the packet is kept live until the read position has passed each quadword.
+// Before a store reuses a quadword PATH1 has already read, send that prefix
+// from memory; the tail stays live for stores that reach it first. A packet
+// finishes at the next XGKICK, the end of the VU1 program, or when all its
+// quads have been read.
+struct Kick {
+    static constexpr std::uint32_t kCycles = 2;  // tag + one quadword every two issue cycles
+    static constexpr std::uint32_t kInactive = 0x80000000u;
+    std::uint32_t address = 0, cycle = kInactive, pc = 0;
+    std::uint32_t sent = 0, end = 0;  // qwords from address: already handed to GIF, and end of parsed tags/data
+    bool eop = false;
+
+    bool active() const { return static_cast<std::int32_t>(cycle) > 0; }
+    void clear() { cycle = kInactive; }
+
+    std::uint32_t progress(std::uint32_t now) const { return (now - cycle) / kCycles; }
+
+    std::uint32_t before_store(std::uint32_t index, std::uint32_t now) const {
+        if (!active()) return 0;
+        const std::uint32_t offset = (index - address) & (kVu1Qwords - 1);
+        const std::uint32_t p = progress(now);
+        return offset >= sent && offset < p ? p : 0;
+    }
+};
+
+extern Kick g_vu1_kick;
+void kick(Kick &packet, std::uint32_t limit = kVu1Qwords);
 void kick(int unit, std::uint32_t address);
+void kick(int unit, std::uint32_t address, std::uint32_t now);
 std::uint32_t top();
 std::uint32_t itop();
 void interpret(int unit, std::uint32_t pc);
+// Entry of the VU program currently being started (set by the runtime before
+// calling a compiled function; used by whole-image entry dispatch).
+std::uint32_t current_entry();
+std::uint32_t current_entry0();
 
 using ProgramFn = void (*)(Vu0Regs &r, std::uint8_t *mem);
 
@@ -37,6 +75,7 @@ struct Program {
 };
 
 void register_programs(const Program *programs, std::uint32_t count);
+void register_vu0_programs(const Program *programs, std::uint32_t count);
 
 inline std::uint32_t lower_major(std::uint32_t lo) { return lo >> 25; }
 // Flag reads bypass the one-instruction VI delay seen by branch operands.
@@ -752,6 +791,14 @@ inline void vadc_cross(const v4u &a, const v4u &b, unsigned uz) {
 }
 
 PS2_VU_INLINE std::uint8_t *qword(std::uint8_t *mem, std::uint32_t index) { return mem + (index & 1023u) * 16u; }
+PS2_VU_INLINE std::uint8_t *qword0(std::uint8_t *mem, std::uint32_t index) { return mem + (index & 255u) * 16u; }
+// VU1 stores call this so XGKICK can preserve the bytes PATH1 already read.
+PS2_VU_INLINE std::uint8_t *store_qword(std::uint8_t *mem, std::uint32_t now, std::uint32_t index) {
+    if (ps2::vu::g_vu1_kick.active()) {
+        if (const std::uint32_t limit = ps2::vu::g_vu1_kick.before_store(index, now)) ps2::vu::kick(ps2::vu::g_vu1_kick, limit);
+    }
+    return qword(mem, index);
+}
 PS2_VU_INLINE void set_vi(Vu0Regs &r, unsigned i, std::uint32_t v) {
     if (i) r.vi[i] = static_cast<std::uint16_t>(v);
 }

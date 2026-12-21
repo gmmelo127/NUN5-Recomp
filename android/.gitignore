@@ -7,3 +7,5 @@ third_party/wgpu-native
 app/src/main/jniLibs/arm64-v8a/libwgpu_native.so
 app/src/main/assets/armsx2/
 app/src/main/jniLibs/arm64-v8a/libgsrunner.so
+app/src/main/jniLibs/arm64-v8a/libgsrunner_direct.so
+app/src/main/jniLibs/

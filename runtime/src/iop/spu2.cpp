@@ -77,6 +77,9 @@ struct Core {
 std::vector<std::uint16_t> g_ram(kRamWords);
 Core g_cores[2];
 bool g_block_end[2][24][2];
+// Master volume L/R sweep state (not serialized; re-derived from the saved
+// master volume registers when a state is loaded).
+Envelope g_master_vol[2][2];
 
 bool *block_end(const Voice &v) {
     const int c = &v >= g_cores[1].voices ? 1 : 0;
@@ -166,10 +169,51 @@ void update_envelope(Voice &v) {
     }
 }
 
+// SPU2 volume slide (VOLL/VOLR and master volumes): bit15 enables the sweep,
+// bits 0-1 are the step, bits 2-6 the shift, bit 12 the phase, bit 13 the
+// direction (decrease) and bit 14 the exponential mode. When the sweep is off
+// the register value is a signed volume (reg << 1).
+std::int32_t volume_slide(Envelope &e, std::uint16_t reg) {
+    if (!(reg & 0x8000u)) {
+        e.level = static_cast<std::int16_t>(reg << 1);
+        return e.level;
+    }
+    const int step = reg & 3u;
+    const int shift = (reg >> 2) & 0x1Fu;
+    const bool phase = (reg & 0x1000u) != 0;
+    const bool decrease = (reg & 0x2000u) != 0;
+    const bool exponential = (reg & 0x4000u) != 0;
+    int step_size = 7 - step;
+    if (decrease) step_size = ~step_size;
+    std::uint32_t counter_inc = 0x8000u >> std::max(0, shift - 11);
+    std::int32_t level_inc = step_size << std::max(0, 11 - shift);
+    if (exponential) {
+        if (!decrease && e.level > 0x6000) counter_inc >>= 2;
+        if (decrease) level_inc = static_cast<std::int16_t>((level_inc * e.level) >> 15);
+    }
+    if (step != 3 && shift != 0x1F) counter_inc = std::max<std::uint32_t>(1, counter_inc);
+    e.counter += static_cast<int>(counter_inc);
+    if (!(exponential && decrease)) level_inc = phase ? -level_inc : level_inc;
+    if (e.counter >= 0x8000) {
+        e.counter = 0;
+        if (!decrease) {
+            e.level = std::clamp<std::int32_t>(e.level + level_inc, -32768, 32767);
+        } else {
+            std::int32_t low = phase ? -32768 : 0;
+            std::int32_t high = phase ? 0 : 32767;
+            if (exponential) {
+                low = 0;
+                high = 32767;
+            }
+            e.level = std::clamp<std::int32_t>(e.level + level_inc, low, high);
+        }
+    }
+    return e.level;
+}
+
 std::int32_t volume(std::uint16_t reg, Envelope &e) {
     if (!(reg & 0x8000u)) return static_cast<std::int16_t>(reg << 1);
-    e.step(reg & 0x7F, reg & 0x2000u, reg & 0x4000u);
-    return e.level;
+    return volume_slide(e, reg);
 }
 
 std::int16_t clamp16(std::int32_t v) { return static_cast<std::int16_t>(std::clamp(v, -32768, 32767)); }
@@ -245,7 +289,9 @@ void render_input(int core, std::int32_t &left, std::int32_t &right, std::int16_
     --k.input_count;
 }
 
-std::int32_t master(std::uint16_t reg) { return reg & 0x8000u ? 0x7FFF : static_cast<std::int16_t>(reg << 1); }
+std::int32_t master_volume(int core, int channel) {
+    return volume_slide(g_master_vol[core][channel], g_cores[core].mvol[channel]);
+}
 
 // Each core streams every sample into fixed rings in SPU RAM, per core c at c*0x800: input L/R (core 1's input is core 0's
 // output), voice 1, voice 3; at 0x1000+c*0x800: dry L/R, wet L/R. Those writes trip IRQA, and some games (Burnout 3:
@@ -287,7 +333,8 @@ void tick() {
     for (unsigned n = 0; n < kBatch; ++n) {
         std::int32_t mix[2] = {};
         for (int c = 0; c < 2; ++c) {
-            const std::int32_t l = sum[c][n][0] * master(g_cores[c].mvol[0]) >> 15, r = sum[c][n][1] * master(g_cores[c].mvol[1]) >> 15;
+            const std::int32_t l = sum[c][n][0] * master_volume(c, 0) >> 15;
+            const std::int32_t r = sum[c][n][1] * master_volume(c, 1) >> 15;
             if (!c) {
                 rings[1][0][n] = clamp16(l);
                 rings[1][1][n] = clamp16(r);
@@ -492,6 +539,7 @@ void reset() {
     kernel::register_job(kernel::kJobSpuTick, [](const kernel::Job &) { tick(); });
     std::fill(g_ram.begin(), g_ram.end(), 0);
     for (Core &k : g_cores) k = Core{};
+    for (auto &core : g_master_vol) for (Envelope &e : core) e = Envelope{};
     std::memset(g_block_end, 0, sizeof g_block_end);
     g_spdif_out = g_spdif_mode = g_spdif_media = 0;
     g_audio.clear();
@@ -525,7 +573,13 @@ void write(std::uint32_t a, std::uint32_t v, unsigned size) {
     v &= 0xFFFFu;
     if (off < 0x760u) write_core((off & 0x400u) ? 1 : 0, off & 0x3FEu, v);
     else if (off < 0x7B0u) {
-        if (std::uint16_t *reg = master_reg((off - 0x760u) / 0x28, (off - 0x760u) % 0x28)) *reg = static_cast<std::uint16_t>(v);
+        const int core = static_cast<int>((off - 0x760u) / 0x28u);
+        const std::uint32_t sub = (off - 0x760u) % 0x28u;
+        if (std::uint16_t *reg = master_reg(core, sub)) {
+            *reg = static_cast<std::uint16_t>(v);
+            if (core >= 0 && core < 2 && (sub == 0u || sub == 2u) && !(v & 0x8000u))
+                g_master_vol[core][sub == 0u ? 0 : 1].level = static_cast<std::int16_t>(v << 1);
+        }
     } else write_global(off, v);
 }
 
@@ -580,7 +634,8 @@ namespace ps2::iop::spu2 {
 void state(ps2::state::Stream &s) {
     s.tag("spu2");
     s.vec(g_ram);
-    for (Core &k : g_cores) {
+    for (int ci = 0; ci < 2; ++ci) {
+        Core &k = g_cores[ci];
         s.pod(k.voices);
         if (s.loading())
             for (const Voice &v : k.voices)
@@ -590,6 +645,13 @@ void state(ps2::state::Stream &s) {
         s.pod(k.irqa);
         s.pod(k.tsa);
         s.pod(k.mvol);
+        if (s.loading()) {
+            for (int ch = 0; ch < 2; ++ch) {
+                g_master_vol[ci][ch] = Envelope{};
+                g_master_vol[ci][ch].level = (k.mvol[ch] & 0x8000u)
+                    ? 0 : static_cast<std::int16_t>(k.mvol[ch] << 1);
+            }
+        }
         s.pod(k.bvol);
         s.pod(k.avol);
         s.pod(k.evol);

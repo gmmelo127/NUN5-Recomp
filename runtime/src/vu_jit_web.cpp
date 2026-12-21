@@ -1,7 +1,10 @@
 #include "vu_jit_web.hpp"
 
 #include "vu_jit.hpp"
+#include "vu_jit_a64.hpp"
+#include "vu_arena.hpp"
 
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
@@ -23,10 +26,23 @@ int mode() {
         if (std::strcmp(env, "all") == 0) return 2;
         if (std::strcmp(env, "check") == 0) return 3;
         return std::strcmp(env, "0") == 0 ? 0 : 1;
+#elif defined(PS2_A64_RECOMP) && defined(__aarch64__)
+        const char *env = std::getenv("PS2_VU_JIT");
+        if (!env) return 1;
+        if (std::strcmp(env, "all") == 0) return 2;
+        if (std::strcmp(env, "check") == 0) return 3;
+        return std::strcmp(env, "0") == 0 ? 0 : 1;
 #else
         return 0;
 #endif
     }();
+    if (const char *env = std::getenv("PS2_VU_JIT")) {
+        static bool once = false;
+        if (!once) {
+            once = true;
+            std::fprintf(stderr, "[vu] native JIT mode %d (%s)\n", value, env);
+        }
+    }
     return value;
 }
 
@@ -38,7 +54,9 @@ struct State {
     vuops::FlagPipe fl;
 };
 
-State g_state;
+State &state() {
+    return *reinterpret_cast<State *>(vu_arena_flags());
+}
 
 }
 
@@ -60,16 +78,27 @@ EM_JS(int, ps2jit_instantiate, (const std::uint8_t *bytes, int size), {
 
 ProgramFn compile(const std::uint8_t *code, std::uint32_t entry) {
     std::vector<std::uint8_t> bytes;
-    const Layout layout{static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(&g_state.fl))};
+    const Layout layout{static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(&state().fl))};
     if (!translate(code, entry, layout, bytes)) return nullptr;
     const int index = ps2jit_instantiate(bytes.data(), static_cast<int>(bytes.size()));
     if (!index) return nullptr;
     return reinterpret_cast<ProgramFn>(static_cast<std::uintptr_t>(index));
 }
+ProgramFn compile_vu0(const std::uint8_t *, std::uint32_t) { return nullptr; }
+
+#elif defined(PS2_A64_RECOMP) && defined(__aarch64__)
+
+ProgramFn compile(const std::uint8_t *code, std::uint32_t entry) {
+    return arm64_compile_vu(code, entry);
+}
+ProgramFn compile_vu0(const std::uint8_t *code, std::uint32_t entry) {
+    return arm64_compile_vu0(code, entry);
+}
 
 #else
 
 ProgramFn compile(const std::uint8_t *, std::uint32_t) { return nullptr; }
+ProgramFn compile_vu0(const std::uint8_t *, std::uint32_t) { return nullptr; }
 
 #endif
 
@@ -96,7 +125,7 @@ EMSCRIPTEN_KEEPALIVE void ps2jit_kick(std::uint32_t address) {
 EMSCRIPTEN_KEEPALIVE std::uint32_t ps2jit_top() { return vu::top(); }
 EMSCRIPTEN_KEEPALIVE std::uint32_t ps2jit_itop() { return vu::itop(); }
 EMSCRIPTEN_KEEPALIVE void ps2jit_interpret(Vu0Regs *r, std::uint32_t pc) {
-    vu::jit::g_state.fl.flush_q(*r);
+    static_cast<vuops::FlagPipe *>(vu_arena_flags())->flush_q(*r);
     if (vu::jit::g_dry) {
         vu::jit::g_escape = pc;
         return;

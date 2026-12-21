@@ -1,0 +1,41 @@
+--- a/pcsx2-gsrunner/Main.cpp
++++ b/pcsx2-gsrunner/Main.cpp
+@@ -2526,10 +2526,16 @@
+ 	s_settings_interface.SetBoolValue("Logging", "EnableTimestamps", true);
+ 	s_settings_interface.SetBoolValue("Logging", "EnableVerbose", true);
+ 
+-	// and show some stats :)
+-	s_settings_interface.SetBoolValue("EmuCore/GS", "OsdShowFPS", true);
+-	s_settings_interface.SetBoolValue("EmuCore/GS", "OsdShowResolution", true);
+-	s_settings_interface.SetBoolValue("EmuCore/GS", "OsdShowGSStats", true);
++	// No ARMSX2 OSD/notifications: the Android app has its own HUD and does not
++	// want GS messages or statistics drawn in the corner of the game image.
++	for (const char* osd_key : {"OsdShowSpeed", "OsdShowFPS", "OsdShowVPS", "OsdShowResolution",
++			"OsdShowGSStats", "OsdShowCPU", "OsdShowGPU", "OsdShowGPUDebug", "OsdShowGPUStats",
++			"OsdShowIndicators", "OsdShowFrameTimes", "OsdShowHardwareInfo", "OsdShowVersion",
++			"OsdShowSettings", "OsdshowPatches", "OsdShowInputs", "OsdShowInputRec",
++			"OsdShowTextureReplacements"})
++		s_settings_interface.SetBoolValue("EmuCore/GS", osd_key, false);
++	s_settings_interface.SetIntValue("EmuCore/GS", "OsdMessagesPos", static_cast<int>(OsdOverlayPos::None));
++	s_settings_interface.SetIntValue("EmuCore/GS", "OsdPerformancePos", static_cast<int>(OsdOverlayPos::None));
+ 
+ 	// remove memory cards, so we don't have sharing violations
+ 	for (u32 i = 0; i < 2; i++)
+--- a/pcsx2/GS/Renderers/Common/GSRenderer.cpp
++++ b/pcsx2/GS/Renderers/Common/GSRenderer.cpp
+@@ -1028,11 +1028,15 @@
+ 
+ void GSRenderer::EndPresentFrame()
+ {
++#ifndef PS2_GSRUNNER_LIBRARY
+ 	if (GSDumpReplayer::IsReplayingDump())
+ 		GSDumpReplayer::RenderUI();
++#endif
+ 
+ 	FullscreenUI::Render();
++#ifndef PS2_GSRUNNER_LIBRARY
+ 	ImGuiManager::RenderOSD();
++#endif
+ 	g_gs_device->EndPresent();
+ 	ImGuiManager::NewFrame();
+ }

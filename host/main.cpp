@@ -22,7 +22,10 @@
 #endif
 #ifdef __ANDROID__
 #include <SDL_system.h>
+#include <fcntl.h>
+#include <signal.h>
 #include <sys/prctl.h>
+#include <sys/stat.h>
 #endif
 
 
@@ -218,6 +221,7 @@ int app_main(int argc, char **argv) {
         else if (a == "--trace-io") ps2::g_options.trace_io = true;
         else if (a == "--trace-threads") ps2::g_options.trace_threads = true;
         else if (a == "--disc" && i + 1 < argc) ps2::g_options.disc_path = argv[++i];
+        else if (a == "--disc-overlay" && i + 1 < argc) ps2::g_options.disc_overlay_path = argv[++i];
         else if (a == "--memcard" && i + 1 < argc) ps2::g_options.memcard_path = argv[++i];
         else if (a == "--trace-iop") ps2::g_options.trace_iop_modules = true;
         else if (a == "--trace-iop-hle") ps2::g_options.trace_iop_hle = true;
@@ -275,6 +279,16 @@ int app_main(int argc, char **argv) {
     // Pass --window to keep it windowed anyway. Note: the resolution loaded
     // from the ini must NOT trigger this, or Screen Mode=Windowed would be
     // ignored and every launch would start fullscreen.
+    // Auto-detect the optional NTSC CCS overlay next to the disc: a folder or
+    // ISO image at <disc parent>/ntsc_data with DATA/NTSC_CCS.FLAG. Explicit
+    // --disc-overlay (used by Android) still wins.
+    if (ps2::g_options.disc_overlay_path.empty() && !ps2::g_options.disc_path.empty()) {
+        std::error_code ec;
+        const std::filesystem::path disc(ps2::g_options.disc_path);
+        const std::filesystem::path candidate = disc.parent_path() / "ntsc_data";
+        if (std::filesystem::is_regular_file(candidate / "DATA" / "NTSC_CCS.FLAG", ec))
+            ps2::g_options.disc_overlay_path = candidate.string();
+    }
     if (!window && resolution_cli && ps2::g_options.out_width > 0 && ps2::g_options.frames_dir.empty()) {
         window = fullscreen = true;
         std::fprintf(stderr, "[window] --resolution implies --fullscreen (pass --window to override)\n");
@@ -342,18 +356,86 @@ int app_main(int argc, char **argv) {
     return rc;
 }
 
+#ifdef __ANDROID__
+namespace {
+char g_native_fail_path[512] = {0};
+char g_native_diag_path[512] = {0};
+
+void android_sig_write(int fd, const char *text) {
+    if (fd >= 0 && text) {
+        const ssize_t r = ::write(fd, text, std::strlen(text));
+        (void)r;
+    }
+}
+
+const char *android_sig_name(int sig) {
+    switch (sig) {
+        case SIGSEGV: return "SIGSEGV (violação de memória)";
+        case SIGABRT: return "SIGABRT (abortado)";
+        case SIGBUS: return "SIGBUS (erro de barramento)";
+        case SIGFPE: return "SIGFPE (erro aritmético)";
+        case SIGILL: return "SIGILL (instrução inválida)";
+        case SIGTRAP: return "SIGTRAP";
+        default: return "sinal desconhecido";
+    }
+}
+
+void android_fatal_signal(int sig) {
+    const char *name = android_sig_name(sig);
+    if (g_native_fail_path[0]) {
+        int fd = ::open(g_native_fail_path, O_WRONLY | O_CREAT | O_TRUNC, 0664);
+        if (fd >= 0) {
+            android_sig_write(fd, "Crash nativo no jogo: ");
+            android_sig_write(fd, name);
+            android_sig_write(fd, "\n");
+            ::close(fd);
+        }
+    }
+    if (g_native_diag_path[0]) {
+        int fd = ::open(g_native_diag_path, O_WRONLY | O_CREAT | O_APPEND, 0664);
+        if (fd >= 0) {
+            android_sig_write(fd, "[CRASH_NATIVO] Processo do jogo encerrado pelo sinal ");
+            android_sig_write(fd, name);
+            android_sig_write(fd, "\n");
+            ::close(fd);
+        }
+    }
+    ::signal(sig, SIG_DFL);
+    ::raise(sig);
+}
+
+void install_android_crash_handlers(const std::string &dir) {
+    const std::string recomp = dir + "/recomp";
+    ::mkdir(recomp.c_str(), 0775);
+    std::snprintf(g_native_fail_path, sizeof g_native_fail_path, "%s/falha_motivo.txt", recomp.c_str());
+    std::snprintf(g_native_diag_path, sizeof g_native_diag_path, "%s/diagnostico.log", recomp.c_str());
+    struct sigaction sa {};
+    sa.sa_handler = android_fatal_signal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_RESETHAND;
+    sigaction(SIGSEGV, &sa, nullptr);
+    sigaction(SIGABRT, &sa, nullptr);
+    sigaction(SIGBUS, &sa, nullptr);
+    sigaction(SIGFPE, &sa, nullptr);
+    sigaction(SIGILL, &sa, nullptr);
+    sigaction(SIGTRAP, &sa, nullptr);
+}
+} // namespace
+#endif
+
 #ifndef __ANDROID__
 int main(int argc, char **argv) { return app_main(argc, argv); }
 #endif
 
 #ifdef __ANDROID__
 extern "C" int SDL_main(int, char **) {
-    // User-provided data lives in the app's external files directory:
-    //   /sdcard/Android/data/com.nun5.recomp/files/
-    //   SLES_556.05  -> patched game ELF
+    // User-provided game data lives in the public, visible folder
+    //   /sdcard/Documents/NUN Recomp/
+    //   SLES_556.05  -> patched game ELF (extracted on device from the user's ISO)
     //   jogo.iso     -> the disc image
-    //   patches.txt  -> optional code patches from the recompiler
+    //   patches.txt  -> runtime patch list
     //   memcard.ps2  -> memory card (created on first save)
+    // The legacy app-specific external directory is kept only as a fallback.
     const char *external = SDL_AndroidGetExternalStoragePath();
     const char *internal = SDL_AndroidGetInternalStoragePath();
     // Android gives app threads a 50 ms timer slack by default: a 33 ms frame
@@ -361,6 +443,8 @@ extern "C" int SDL_main(int, char **) {
     // inherit this; the render/VU threads are created later in SDL_main.
     prctl(PR_SET_TIMERSLACK, 1UL, 0, 0, 0);
     std::vector<std::string> dirs;
+    if (const char *public_dir = std::getenv("PS2_PUBLIC_DATA_DIR"); public_dir && *public_dir)
+        dirs.emplace_back(public_dir);
     if (external && *external) dirs.emplace_back(external);
     if (internal && *internal) dirs.emplace_back(internal);
     dirs.emplace_back("/sdcard/Android/data/com.nun5.recomp/files");
@@ -384,9 +468,36 @@ extern "C" int SDL_main(int, char **) {
         std::setvbuf(stderr, nullptr, _IONBF, 0);
         std::setvbuf(stdout, nullptr, _IONBF, 0);
     }
+    install_android_crash_handlers(dir);
     const std::string elf = dir + "/SLES_556.05";
     const std::string disc = dir + "/jogo.iso";
     const std::string patches = dir + "/patches.txt";
+    // Apply the PAL->NTSC video-mode instruction patches automatically (the
+    // extracted ELF itself is kept untouched): without them the game keeps its
+    // PAL 25 Hz video mode even with runtime --ntsc. Appended only when absent,
+    // keeping any other user patches.
+    {
+        bool has_ntsc_mode = false;
+        if (std::FILE *pf = std::fopen(patches.c_str(), "rb")) {
+            char buf[4096];
+            std::string content;
+            std::size_t n;
+            while ((n = std::fread(buf, 1, sizeof buf, pf)) > 0) content.append(buf, n);
+            std::fclose(pf);
+            has_ntsc_mode = content.find("0010674C") != std::string::npos;
+        }
+        if (!has_ntsc_mode) {
+            if (std::FILE *pf = std::fopen(patches.c_str(), "ab")) {
+                static const char kVideoModePatches[] =
+                        "\npatch=1,EE,2010674C,extended,00000000\n"
+                        "patch=1,EE,20106750,extended,24040002\n"
+                        "patch=1,EE,2010B54C,extended,3C048000\n"
+                        "patch=1,EE,205B938C,extended,46534D00\n";
+                std::fwrite(kVideoModePatches, 1, sizeof kVideoModePatches - 1, pf);
+                std::fclose(pf);
+            }
+        }
+    }
     const std::string memcard = dir + "/memcard.ps2";
     // Settings and save states stay next to the game data, which is the only
     // writable place the app owns on modern Android.
@@ -399,6 +510,9 @@ extern "C" int SDL_main(int, char **) {
     setenv("PS2_GS_BACKEND", "gsdx", 1);
     setenv("PS2_GS_RENDERER", "vulkan", 1);
     setenv("PS2_GPU_BACKEND", "vulkan", 1);
+    // Default Android backend: GPL GSdx in its own :gs Service process.
+    // env.txt can override with PS2_GS_MODE=inprocess or legacy.
+    setenv("PS2_GS_MODE", "service", 0);
     setenv("PS2_APP_FILES_DIR", dir.c_str(), 1);
     if (internal && *internal) setenv("PS2_INTERNAL_FILES_DIR", internal, 1);
     // Optional tuning without rebuilding: KEY=VALUE per line (same variables
@@ -432,10 +546,19 @@ extern "C" int SDL_main(int, char **) {
     std::vector<std::string> storage;
     storage.push_back("naruto5");
     storage.push_back(elf);
+    // The Android build always runs the NTSC timing (30 Hz logic / 60 Hz
+    // fields), matching the Japanese version; the PAL ISO assets are retimed
+    // by the 5/6 fallback or replaced by the optional NTSC CCS overlay.
+    storage.push_back("--ntsc");
     storage.push_back("--window");
     if (exists(disc)) {
         storage.push_back("--disc");
         storage.push_back(disc);
+        const std::string overlay = dir + "/ntsc_data";
+        if (exists(overlay + "/DATA/NTSC_CCS.FLAG")) {
+            storage.push_back("--disc-overlay");
+            storage.push_back(overlay);
+        }
     } else {
         std::fprintf(stderr, "[android] %s not found; booting without a disc\n", disc.c_str());
     }

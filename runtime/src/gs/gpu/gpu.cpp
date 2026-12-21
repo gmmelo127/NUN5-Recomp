@@ -3456,7 +3456,7 @@ void draw(const State &st, const Vertex *vin, int count) {
         if (dv && !done && df == std::strtoull(dv, nullptr, 10)) {
             done = true;
             if (std::FILE *f = std::fopen("/tmp/vu1_mem_ours.bin", "wb")) {
-                std::fwrite(g_vu1_mem, 1, sizeof g_vu1_mem, f);
+                std::fwrite(g_vu1_mem, 1, kVu1MemBytes, f);
                 std::fclose(f);
             }
             if (std::FILE *f = std::fopen("/tmp/vu1_code_ours.bin", "wb")) {

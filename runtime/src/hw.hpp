@@ -14,7 +14,8 @@ namespace ps2 {
 extern std::uint8_t g_vu0_code[4096];
 extern std::uint8_t g_vu0_mem[4096];
 extern std::uint8_t g_vu1_code[16384];
-extern std::uint8_t g_vu1_mem[16384];
+extern std::uint8_t *g_vu1_mem;
+inline constexpr std::size_t kVu1MemBytes = 16384;
 
 std::uint32_t physical(std::uint32_t a);
 

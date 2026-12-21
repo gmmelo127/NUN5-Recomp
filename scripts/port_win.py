@@ -319,19 +319,24 @@ class Port:
     def finalize(self):
         log("== [5/6] vector unit programs")
         vu = self.game / "vu1"
-        # Static pass first: recover every microprogram listed in the manifest
-        # from the user's own ELF, so a fresh install is fully AOT without
-        # playing. Recording stays as a fallback for anything not found.
-        manifest = ROOT / "scripts" / "vu1_manifest.txt"
-        if manifest.is_file() and self.elf.is_file():
-            proc = self.run([self.tool("vurecomp"), "--scan", self.elf, manifest, vu], capture=True, timeout=900)
-            for line in (proc.stdout or "").splitlines():
-                if "vuscan" in line:
-                    log(line.strip())
-        if any(vu.glob("*.bin")):
-            self.run([self.tool("vurecomp"), vu, self.generated], capture=True, timeout=900)
+        auto = self.run([self.tool("vurecomp"), "--elf", self.elf, self.generated],
+                        capture=True, timeout=900, check=False) if self.elf.is_file() else None
+        if auto is not None and auto.returncode == 0:
+            for line in (auto.stdout or "").splitlines():
+                log("  " + line.strip())
         else:
-            log("none recorded, the native runner interprets them")
+            # Fallback for executables without an embedded VU MPG archive:
+            # use the manifest/recorded snapshots from exploration, if any.
+            manifest = ROOT / "scripts" / "vu1_manifest.txt"
+            if manifest.is_file() and self.elf.is_file():
+                proc = self.run([self.tool("vurecomp"), "--scan", self.elf, manifest, vu], capture=True, timeout=900)
+                for line in (proc.stdout or "").splitlines():
+                    if "vuscan" in line:
+                        log(line.strip())
+            if any(vu.glob("*.bin")):
+                self.run([self.tool("vurecomp"), vu, self.generated], capture=True, timeout=900)
+            else:
+                log("none recorded, the native runner interprets them")
         log("== [6/6] builds")
         self.build(final=True)
 

@@ -1,7 +1,7 @@
 # Linux — instalação, uso e solução de problemas
 
 Este guia cobre o código-fonte e os pacotes Linux x86_64. Para jogar com o
-pacote pronto, extraia `naruto5-recomp-toolchain-0.2-linux-x86_64.tar.xz` e
+pacote pronto, extraia `naruto5-recomp-toolchain-0.3-linux-x86_64.tar.xz` e
 execute `./instalar.sh /caminho/Naruto5.iso`.
 
 ## 1. Requisitos
@@ -51,6 +51,14 @@ cd ps2-web-recomp
 ./instalar.sh /caminho/Naruto5.iso
 ```
 
+Opcionalmente, já no setup, você pode adicionar a ISO japonesa para gerar o
+patch de animações CCS 30 fps (ultimate jutsus) — veja a seção 3:
+
+```bash
+./instalar.sh /caminho/Naruto5.iso --iso-jp "/caminho/Naruto Shippuden - Narutimate Accel 2 (Japan).iso"
+# ou rode sem --iso-jp e responda ao prompt opcional do instalador
+```
+
 O `instalar.sh`:
 
 1. verifica as dependências e o compilador;
@@ -58,7 +66,10 @@ O `instalar.sh`:
    `generated/naruto/` e compilar `build/native-naruto/ps2run`;
 3. tenta compilar o backend GSdx (GPL-3.0) quando o submódulo PCSX2 e o Clang
    estão disponíveis. Sem ele, o jogo cai no renderer WebGPU interno (mais
-   lento).
+   lento);
+4. se a ISO japonesa for informada (por `--iso-jp`, variável `ISO_JP` ou no
+   prompt opcional), gera `games/naruto/ntsc_data/` com `scripts/ntsc_ccs.py`.
+   Nada da ISO japonesa é incluído no repositório ou no pacote.
 
 Se a ISO não for informada, o script procura `jogo.iso` na pasta atual e nas
 pastas acima.
@@ -81,6 +92,59 @@ PS2_GS_BACKEND=software ./jogar.sh   # força o renderer WebGPU interno
 PS2_GS_BACKEND=gsdx ./jogar.sh       # força o GSdx (se instalado)
 ```
 
+**Timing nativo NTSC (30 fps/60 Hz) e patch opcional de animações CCS:** o
+`./jogar.sh` usa por padrão a ISO PAL original `games/naruto/disc.iso`. O
+runtime reconhece o patch opcional em `games/naruto/ntsc_data/` (arquivos
+`DATA/DATA.CVM` e `DATA/NTSC_CCS.FLAG`) e o aplica automaticamente via
+`--disc-overlay`, sem modificar a ISO PAL. O overlay é gerado localmente a
+partir da sua ISO PAL + ISO japonesa (Narutimate Accel 2): o
+`scripts/ntsc_ccs.py` lê o `DATA/DATA.CVM` das duas ISOs, substitui somente os
+194 streams CCS de animação de 30 fps (187 `STR/D*.CCS` + 7 `SCENE/PPT*.CCS`,
+incluindo os ultimate jutsus) e mantém localização, textos, menus, texturas e
+scripts PAL. O overlay ocupa cerca de 785 MB e não é distribuído no
+repositório.
+
+Para adicionar/trocar a ISO japonesa a qualquer momento:
+
+```bash
+./jogar.sh --adicionar-iso-jp "/caminho/Naruto Shippuden - Narutimate Accel 2 (Japan).iso"
+# ou, com o jogo aberto: Recomp Settings -> Game Settings -> Adicionar ISO japonesa (CCS 30fps)
+# e pressione X; feche e abra o jogo para ativar.
+./jogar.sh --remover-ccs-jp   # volta às animações CCS PAL originais
+```
+
+O runtime detecta o overlay pelo marcador `DATA/NTSC_CCS.FLAG`, roda o
+acumulador de quadros nativo a 30 Hz e usa passo 1/2 exato no retime de 60 Hz
+(sem interpolar; quadros nativos repetidos em 60/120 Hz). Sem o overlay (ISOs
+apenas PAL), o runtime mantém a escala 5/6 para os CCS PAL de 25 Hz sobre a
+lógica NTSC de 30 Hz. Save states antigos feitos com os CCS PAL de 25 Hz podem
+ser incompatíveis e devem ser recriados. A pasta legada
+`games/naruto/ntsc_disc/` (árvore PAL remontada manualmente com os mesmos 194
+streams) continua podendo ser passada explicitamente como caminho para
+`./jogar.sh`.
+
+Os passos de animação de cena/MAX compensados para 25 Hz (`0x133`/`0x170`,
+usados na introdução do título e em cenas ADV) também são escalados por 5/6
+em `--ntsc` (`ps2::scene_anim_step()`), para a animação acompanhar o áudio em
+tempo real do `SOUND.AFS` com a lógica a 30 Hz; `--pal` nativo permanece
+inalterado. O JIT ARM64 do Android aplica as mesmas regras (passo de cena/MAX
+em `0x001BF9A0` e acumulador de ator/CCS em `0x001B8FFC`).
+
+**Save states compactos (PC e Android):** `save_state()` comprime o estado da
+máquina com zlib (`N5STZ01`) antes de gravar; um state de ~40–80 MB cai para
+~4–6 MB (5–15%). `load_state()` continua aceitando os arquivos antigos sem
+compressão (`PS2STATE`). No Android o menu **Saves → States salvos** também
+mostra miniaturas dos estados salvos.
+
+**Bloom/post-effects no GSdx:** o host sintético do GSdx não consulta o GameDB
+do PCSX2. Para evitar o halo/fantasma ao redor dos personagens, o runtime passa
+os fixes do `SLES-55605` (`UserHacks_HalfPixelOffset=2` e
+`UserHacks_native_scaling=2`) em upscale 2x–4x; em 6x permanece o
+`native_scaling=3` já usado para o padrão de linhas do cenário. `PS2_GS_OPTS`
+continua sobrescrevendo esses valores quando necessário. O backend ARMSX2 do
+Android recebe as mesmas opções e mantém `native_scaling=Aggressive` em
+2x–4x também ao trocar a resolução em tempo real.
+
 ## 4. Backend GSdx (opcional)
 
 O GSdx usa o PCSX2 como processo separado. Para compilar a partir do código:
@@ -101,7 +165,17 @@ PCSX2_PREFIX="/opt/plutovg;/opt/plutosvg;/opt/ryml" scripts/build_gsdx_backend.s
 
 O backend também é procurado ao lado do `ps2run` (`gsdx/pcsx2-gsrunner`) e em
 `toolchain/gsdx/` nos pacotes. Sem o binário ou sem Vulkan, o jogo usa o
-renderer WebGPU interno.
+renderer WebGPU interno. O script aplica ainda `patches/pcsx2-gsrunner-settings.patch`
+(parser de `-set` + `SPU2/Output/Backend=Null`) e copia `resources/` de
+`third_party/pcsx2/bin/resources` quando necessário; confirme
+`[gsdx] backend ready` no log.
+
+**Áudio de baixa latência:** se `libpipewire-0.3` (headers via `pkg-config`)
+estiver disponível na compilação, o `ps2run` usa um stream PipeWire nativo com
+quantum de 64 frames e callback em tempo real (fila de ~14–18 ms). Sem
+PipeWire ele usa SDL/PulseAudio (fila de ~18–24 ms). No PC Linux com PipeWire a
+latência gerada→monitor caiu de ~35 ms para ~17–18 ms (com ~2 ms de ALSA);
+`PS2_AUDIO_BACKEND=sdl` força o caminho SDL.
 
 ## 5. Problemas comuns
 

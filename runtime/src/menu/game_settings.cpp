@@ -183,11 +183,9 @@ void apply_display(const std::map<std::string, std::string> &values, std::string
     }
     if (auto it = values.find("retime"); it != values.end())
         ps2::set_retime(lower(it->second) == "on", 0.5f);
-    // The native game runs at 30 fps; presenting it at 60 only duplicates
-    // frames and makes external FPS counters (MSI Afterburner) read 60. Keep
-    // the native 30 fps presentation unless the 60 fps retime is enabled; an
-    // explicit 120 is still honoured for high-refresh displays.
-    if (!ps2::retime_enabled() && ps2::g_options.hz == 60) ps2::g_options.hz = 30;
+    // The FPS item is the presentation cap (30/60/120); keep an explicit 60
+    // even with Retime Off so the three menu modes actually take effect.
+    // V-Sync On still caps it to the display and the game logic stays native.
     if (auto it = values.find("hud_scale"); it != values.end()) {
         const std::string v = it->second;
         if (lower(v) != "auto") set_env("PS2_HUD_SCALE", v);

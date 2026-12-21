@@ -1,4 +1,5 @@
 #include "hw.hpp"
+#include "vu_arena.hpp"
 #include "debug_path.hpp"
 #include "vu_micro.hpp"
 #include "ps2/memory.hpp"
@@ -11,6 +12,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <algorithm>
+#include <set>
+#include <utility>
 
 namespace ps2 {
 
@@ -19,7 +23,7 @@ alignas(64) std::uint8_t g_spr[kScratchpadSize];
 alignas(64) std::uint8_t g_vu0_code[4096];
 alignas(64) std::uint8_t g_vu0_mem[4096];
 alignas(64) std::uint8_t g_vu1_code[16384];
-alignas(64) std::uint8_t g_vu1_mem[16384];
+std::uint8_t *g_vu1_mem = vu_arena_mem();
 
 namespace {
 
@@ -73,10 +77,12 @@ void log_store128(std::uint32_t a, const Reg128 &v) {
                      static_cast<unsigned long long>(frame_count()), g_cpu.pc, a + i * 4, old[i], v.w[i]);
 }
 std::uint32_t g_watch_base = 0, g_watch_end = 0;
+bool g_host_read_suppress = false;
 bool g_read_watch_on = false;
 std::uint32_t g_read_watch_base = 0, g_read_watch_end = 0;
 
 void read_watched_slow(std::uint32_t a) {
+    if (g_host_read_suppress) return;
     if ((g_mem_flags & kMemReadWatch) && a >= g_read_watch_base && a < g_read_watch_end) [[unlikely]] read_watch_hit(a);
     if ((g_mem_flags & kMemPoseMap) && a >= 0x00C20800u && a < 0x00C26000u) [[unlikely]] pose_map_hit(a);
 }

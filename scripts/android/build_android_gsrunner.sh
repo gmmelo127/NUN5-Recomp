@@ -1,15 +1,16 @@
 #!/bin/sh
-# Builds ARMSX2's arm64 pcsx2-gsrunner (the GPL-3.0 hardware GS backend) with
-# the recomp IPC / FMV patch and installs it into the Android project.
+# Builds ARMSX2's arm64 libgsrunner_direct.so (the GPL-3.0 hardware GS backend
+# running in the app's separate :gs Service process) with the recomp IPC/FMV
+# and direct SurfaceView presentation patches.
 #
 #   ARMSX2_DIR=/path/to/ARMSX2-master scripts/android/build_android_gsrunner.sh
 #
 # Requirements: ARMSX2 source tree, Android SDK/NDK 27.2.12479018, CMake 3.22
 # (from the SDK), Ninja, JDK for the later Gradle build. The script patches the
 # ARMSX2 tree in place, fetches shaderc's missing glslang/SPIR-V sources once,
-# builds pcsx2-gsrunner, strips it to
-# android/app/src/main/jniLibs/arm64-v8a/libgsrunner.so and copies the GS
-# shader/font resources to android/app/src/main/assets/armsx2/resources.
+# builds the gsrunner_direct shared library, strips it to
+# android/app/src/main/jniLibs/arm64-v8a/libgsrunner_direct.so and copies the
+# GS shader/font resources to android/app/src/main/assets/armsx2/resources.
 set -e
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
@@ -32,9 +33,13 @@ CMAKE_BIN=${CMAKE_BIN:-$ANDROID_HOME/cmake/3.22.1/bin/cmake}
     exit 1
 }
 
-if ! grep -q 'PS2_GS_APP_ROOT' "$ARMSX2_DIR/pcsx2-gsrunner/Main.cpp"; then
+if ! grep -q 'ps2_gsrunner_embedded_main' "$ARMSX2_DIR/pcsx2-gsrunner/Main.cpp"; then
     echo "== applying patches/armsx2-android-gsrunner.patch"
     patch -p1 -d "$ARMSX2_DIR" < "$ROOT/patches/armsx2-android-gsrunner.patch"
+fi
+if ! grep -q 'No ARMSX2 OSD/notifications' "$ARMSX2_DIR/pcsx2-gsrunner/Main.cpp"; then
+    echo "== applying patches/armsx2-disable-osd.patch"
+    patch -p1 -d "$ARMSX2_DIR" < "$ROOT/patches/armsx2-disable-osd.patch"
 fi
 
 # The recovered ARMSX2 source zip omits shaderc's git submodules.
@@ -66,13 +71,13 @@ mkdir -p "$BUILD_DIR"
     -DCMAKE_CXX_FLAGS="-O3" \
     -DCMAKE_EXE_LINKER_FLAGS="-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384"
 
-echo "== building pcsx2-gsrunner"
-"$CMAKE_BIN" --build "$BUILD_DIR" --target pcsx2-gsrunner -j "$(nproc 2>/dev/null || echo 4)"
+echo "== building gsrunner_direct"
+"$CMAKE_BIN" --build "$BUILD_DIR" --target gsrunner_direct -j "$(nproc 2>/dev/null || echo 4)"
 
 STRIP="$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
-OUT="$ROOT/android/app/src/main/jniLibs/arm64-v8a/libgsrunner.so"
+OUT="$ROOT/android/app/src/main/jniLibs/arm64-v8a/libgsrunner_direct.so"
 mkdir -p "$(dirname "$OUT")"
-cp "$BUILD_DIR/pcsx2-gsrunner/pcsx2-gsrunner" "$OUT"
+cp "$BUILD_DIR/pcsx2-gsrunner/libgsrunner_direct.so" "$OUT"
 "$STRIP" --strip-unneeded "$OUT"
 echo "== installed $OUT"
 

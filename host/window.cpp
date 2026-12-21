@@ -32,8 +32,17 @@
 #ifndef _WIN32
 #include <dirent.h>
 #endif
+#if defined(__linux__) && defined(PS2_PIPEWIRE_AUDIO) && !defined(__ANDROID__)
+#include <pipewire/pipewire.h>
+#include <pipewire/thread-loop.h>
+#include <spa/param/audio/format-utils.h>
+#endif
 #ifdef __ANDROID__
+#include <aaudio/AAudio.h>
 #include <jni.h>
+#if defined(PS2_A64_RECOMP)
+#include "jit/a64_runtime.hpp"
+#endif
 // runtime/src/gs/gpu/gpu.cpp: measured panel refresh period in ms (0 if not
 // available yet). Used to pace NTSC fields to the display vsync.
 extern "C" double ps2_vsync_period_ms();
@@ -92,17 +101,51 @@ SDL_Window *g_window = nullptr;
 SDL_Renderer *g_renderer = nullptr;
 SDL_Texture *g_texture = nullptr;
 SDL_AudioDeviceID g_audio = 0;
+#ifdef __ANDROID__
+AAudioStream *g_aaudio = nullptr;
+#endif
+#if defined(__linux__) && defined(PS2_PIPEWIRE_AUDIO) && !defined(__ANDROID__)
+pw_thread_loop *g_pw_loop = nullptr;
+pw_stream *g_pw_stream = nullptr;
+std::atomic<int> g_pw_stream_state{PW_STREAM_STATE_UNCONNECTED};
+#endif
+std::atomic<bool> g_audio_ready{false};
+// Low-latency audio path: SPU2 ticks queue into a lock-free SPSC ring and the
+// audio callback fills the device directly with small fragments instead of
+// SDL_QueueAudio's large drain queue (which added ~40 ms). On Android the
+// ring is consumed by an AAudio low-latency (MMAP) stream; SDL's callback
+// (small OpenSL ES fragments) is the fallback and the desktop path.
+constexpr unsigned kAudioFrames = 128;        // 2.67 ms SDL fragment at 48 kHz
+constexpr std::uint64_t kAudioRingFrames = 8192; // power of two
+constexpr std::uint64_t kAudioRingMask = kAudioRingFrames - 1;
+std::atomic<std::uint64_t> g_audio_wr{0}, g_audio_rd{0};
+std::int16_t *g_audio_ring = nullptr;
+std::atomic<int> g_volume_percent{100};
+std::uint64_t audio_queued_frames();
+static void log_audio_stats();
+// Diagnostic counters (only printed with PS2_AUDIO_STATS=1).
+std::atomic<std::uint64_t> g_audio_offered{0};
+std::atomic<std::uint64_t> g_audio_under_frames{0};
+std::atomic<std::uint64_t> g_audio_under_events{0};
+std::atomic<std::uint64_t> g_audio_dropped_frames{0};
+std::atomic<std::uint64_t> g_audio_cb_calls{0};
+std::atomic<unsigned> g_audio_cb_min{0}, g_audio_cb_max{0};
+std::atomic<unsigned> g_audio_q_min{0xFFFFFFFFu}, g_audio_q_max{0};
 // the keyboard drives the first controller port along with the first game controller, a second one is player 2
 SDL_GameController *g_pads[2] = {};
 std::uint32_t g_tex_w = 0, g_tex_h = 0;
 std::uint64_t g_last = 0;
 int g_display_hz = 60;
 std::atomic<std::uint64_t> g_presents{0};
+// Smooth pacing anchor: emulated cycles -> host performance counter.
+std::uint64_t g_pace_emu0 = 0, g_pace_wall0 = 0;
+bool g_pace_anchor = false;
 std::mutex g_speed_mutex;
 // Compact performance text shown by the Android overlay (MainActivity polls it
 // through the nativePerf() JNI bridge). Guarded because the UI thread reads it.
 std::mutex g_perf_mutex;
 std::string g_perf_text;
+std::mutex g_pad_mtx;
 // Virtual on-screen touch controls (MainActivity's TouchControlsView writes
 // here through nativeVirtualPad). Port 0 merges them with keyboard/gamepad.
 std::atomic<std::uint32_t> g_vpad_buttons{0};
@@ -110,9 +153,30 @@ std::atomic<std::uint8_t> g_vpad_lx{0x80};
 std::atomic<std::uint8_t> g_vpad_ly{0x80};
 std::atomic<std::uint8_t> g_vpad_rx{0x80};
 std::atomic<std::uint8_t> g_vpad_ry{0x80};
+#ifdef __ANDROID__
+// Physical USB/Bluetooth controllers are decoded and remapped by the Android
+// layer (GamepadManager.java) and pushed here. Two independent ports (P1/P2).
+struct AndroidPadState {
+    std::atomic<bool> connected{false};
+    std::atomic<std::uint32_t> buttons{0};
+    std::atomic<std::uint8_t> lx{0x80}, ly{0x80}, rx{0x80}, ry{0x80};
+    std::atomic<std::uint8_t> l2{0xFF}, r2{0xFF};
+};
+AndroidPadState g_android_pads[2];
+#endif
+bool physical_pad_connected(int port) {
+    if (port < 0 || port > 1) return false;
+#ifdef __ANDROID__
+    if (g_android_pads[port].connected.load(std::memory_order_acquire)) return true;
+#endif
+    return g_pads[port] != nullptr;
+}
 std::vector<std::uint32_t> g_pixels;
 bool g_gpu_present = false;
+bool g_direct_present = false;
 std::atomic<bool> g_app_paused{false};
+std::atomic<bool> g_menu_paused{false};
+std::atomic<bool> g_speed_reset_pending{false};
 bool g_need_reattach = false;
 bool parse_size(const std::string &v, int &w, int &h) {
     return std::sscanf(v.c_str(), "%dx%d", &w, &h) == 2 && w >= 320 && h >= 200;
@@ -297,6 +361,168 @@ static void apply_window_aspect(bool resize) {
     }
 }
 
+std::string shell_quote(const std::string &text) {
+    std::string out = "'";
+    for (char c : text) {
+        if (c == '\'') out += "'\\''";
+        else out += c;
+    }
+    out += "'";
+    return out;
+}
+
+std::string pick_file_dialog(const std::string &title, const std::string &filter_label,
+                             const std::string &filter_pattern) {
+#ifdef _WIN32
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path tmp = fs::temp_directory_path(ec) / "nun5_jp_iso_path.txt";
+    fs::remove(tmp, ec);
+    auto ps_quote = [](const std::string &text) {
+        std::string out;
+        for (char c : text) {
+            if (c == '\'') out += "''";
+            else out += c;
+        }
+        return out;
+    };
+    const std::string filter = "Imagens ISO (*.iso)|*.iso|Todos os arquivos (*.*)|*.*";
+    const std::string cmd = "powershell -NoProfile -STA -Command \"Add-Type -AssemblyName System.Windows.Forms; "
+                            "$d = New-Object System.Windows.Forms.OpenFileDialog; $d.Title = '" + ps_quote(title) +
+                            "'; $d.Filter = '" + filter + "'; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) "
+                            "{ [IO.File]::WriteAllText('" + ps_quote(tmp.string()) + "', $d.FileName) }\"";
+    std::system(cmd.c_str());
+    std::string path;
+    if (std::FILE *f = std::fopen(tmp.string().c_str(), "rb")) {
+        char buf[4096];
+        const std::size_t n = std::fread(buf, 1, sizeof buf - 1, f);
+        std::fclose(f);
+        path.assign(buf, n);
+        while (!path.empty() && (path.back() == '\n' || path.back() == '\r' || path.back() == ' ')) path.pop_back();
+        fs::remove(tmp, ec);
+    }
+    return path;
+#else
+    if (std::filesystem::is_directory("/proc/self/fd")) {
+        std::string cmd;
+        if (std::system("command -v zenity >/dev/null 2>&1") == 0) {
+            cmd = "zenity --file-selection --title=" + shell_quote(title) +
+                  " --file-filter=" + shell_quote(filter_label + " (" + filter_pattern + ") | " + filter_pattern) +
+                  " --file-filter=" + shell_quote("Todos os arquivos | *") + " 2>/dev/null";
+        } else if (std::system("command -v kdialog >/dev/null 2>&1") == 0) {
+            cmd = "kdialog --getopenfilename \"$HOME\" " +
+                  shell_quote(filter_pattern + "|" + filter_label) +
+                  " --title " + shell_quote(title) + " 2>/dev/null";
+        }
+        if (!cmd.empty()) {
+            std::FILE *pipe = popen(cmd.c_str(), "r");
+            if (!pipe) return {};
+            char buf[4096];
+            std::string path;
+            if (std::fgets(buf, sizeof buf, pipe)) {
+                path = buf;
+                while (!path.empty() && (path.back() == '\n' || path.back() == '\r')) path.pop_back();
+            }
+            const int status = pclose(pipe);
+            if (status == 0) return path;
+            return {};
+        }
+    }
+    return {};
+#endif
+}
+
+void run_add_jp_iso() {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const std::string jp = pick_file_dialog("Selecionar ISO japonesa (Narutimate Accel 2)", "Imagens ISO", "*.iso *.ISO");
+    if (jp.empty()) {
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_INFORMATION, "Recomp Settings",
+                                 "Operação cancelada.", g_window);
+        return;
+    }
+    if (!fs::is_regular_file(jp, ec)) {
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Recomp Settings",
+                                 "Arquivo não encontrado.", g_window);
+        return;
+    }
+
+    // Locate the project/unpacked run root (where scripts/ntsc_ccs.py lives).
+    std::vector<fs::path> roots;
+    const auto add_tree = [&](fs::path dir, int levels) {
+        for (int i = 0; i < levels && !dir.empty(); ++i) {
+            roots.push_back(dir);
+            const fs::path parent = dir.parent_path();
+            if (parent == dir) break;
+            dir = parent;
+        }
+    };
+    const fs::path cwd = fs::current_path(ec);
+    if (!ec) add_tree(cwd, 5);
+    const fs::path settings = ps2::menu::settings_path();
+    if (settings.has_parent_path()) add_tree(fs::absolute(settings, ec).parent_path(), 5);
+#ifndef _WIN32
+    {
+        char buf[4096];
+        const ssize_t n = readlink("/proc/self/exe", buf, sizeof buf - 1);
+        if (n > 0) { buf[n] = '\0'; add_tree(fs::path(buf).parent_path(), 7); }
+    }
+#endif
+    fs::path script, root;
+    for (const fs::path &r : roots) {
+        const fs::path candidate = r / "scripts" / "ntsc_ccs.py";
+        if (fs::is_regular_file(candidate, ec)) { script = candidate; root = r; break; }
+    }
+    if (script.empty()) root = cwd.empty() ? fs::path(".") : cwd;
+    if (script.empty()) {
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Recomp Settings",
+                                 "scripts/ntsc_ccs.py não encontrado. Rode ./jogar.sh --adicionar-iso-jp <iso>.",
+                                 g_window);
+        return;
+    }
+
+    // Prefer the original PAL ISO; the extracted ntsc_disc folder is not used
+    // as the base because it may already contain the old merged patch.
+    fs::path pal;
+    const fs::path disc(ps2::g_options.disc_path);
+    std::vector<fs::path> pal_candidates = {
+        root / "games" / "naruto" / "disc.iso",
+        root / "jogo.iso",
+        cwd / "games" / "naruto" / "disc.iso",
+        cwd / "jogo.iso",
+    };
+    if (!disc.empty() && fs::is_regular_file(disc, ec)) pal_candidates.push_back(disc);
+    else if (!disc.empty() && fs::is_directory(disc, ec) && disc.filename() != "ntsc_disc")
+        pal_candidates.push_back(disc);
+    for (const fs::path &candidate : pal_candidates) {
+        if (fs::exists(candidate, ec)) { pal = candidate; break; }
+    }
+    if (pal.empty()) {
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Recomp Settings",
+                                 "ISO/pasta PAL original não encontrada (jogo.iso).", g_window);
+        return;
+    }
+    fs::path out = pal.parent_path() / "ntsc_data";
+    const std::string cmd = "python3 " + shell_quote(script.string()) +
+                            " --pal " + shell_quote(pal.string()) +
+                            " --jp " + shell_quote(jp) +
+                            " --out " + shell_quote(out.string());
+    std::fprintf(stderr, "[menu] building NTSC CCS overlay: %s\n", cmd.c_str());
+    const int status = std::system(cmd.c_str());
+    if (status == 0) {
+        const std::string msg = "Patch de animações CCS (30 fps) gerado com sucesso!\n\n" +
+                                (out / "DATA" / "DATA.CVM").string() +
+                                "\n\nFeche e abra o jogo novamente (./jogar.sh) para ativar. "
+                                "O restante do jogo PAL continua inalterado; apenas as animações dos ultimate jutsus são trocadas.";
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_INFORMATION, "Recomp Settings", msg.c_str(), g_window);
+        std::fprintf(stderr, "[menu] NTSC CCS overlay written to %s\n", out.string().c_str());
+    } else {
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Recomp Settings",
+                                 "Não foi possível gerar o patch CCS. Verifique a ISO japonesa e o espaço livre (~800 MB).",
+                                 g_window);
+    }
+}
+
 void apply_menu_all() {
     const ps2::menu::Item *res = menu_find("resolution");
     const ps2::menu::Item *mode = menu_find("screen_mode");
@@ -368,6 +594,7 @@ void apply_menu_all() {
         if (cap > 0) {
             if (ps2::g_options.vsync && g_display_hz > 0) cap = std::min(cap, g_display_hz);
             ps2::g_options.hz = cap;
+            ps2::g_options.fps = cap;
             ps2::menu::menu().set_value("recomp", "fps", std::to_string(cap));
         }
     }
@@ -397,6 +624,44 @@ bool create_renderer() {
     }
     return true;
 }
+
+#ifdef __ANDROID__
+// Hands the SurfaceView's ANativeWindow to the runtime so the embedded GSdx
+// library can create and own its own Vulkan swapchain on it. Waiting for a
+// stable landscape drawable avoids binding a half-created surface.
+static bool publish_android_surface(bool wait_stable) {
+    if (!g_window) return false;
+    SDL_SysWMinfo info;
+    int last_w = 0, last_h = 0;
+    const int tries = wait_stable ? 30 : 3;
+    for (int i = 0; i < tries; ++i) {
+        SDL_PumpEvents();
+        SDL_VERSION(&info.version);
+        int w = 0, h = 0;
+        SDL_GetWindowSizeInPixels(g_window, &w, &h);
+        if (SDL_GetWindowWMInfo(g_window, &info) && info.subsystem == SDL_SYSWM_ANDROID &&
+            info.info.android.window && w > 0 && h > 0) {
+            if (!wait_stable || (w == last_w && h == last_h && w > h)) {
+                ps2::set_android_surface(info.info.android.window, w, h);
+                std::fprintf(stderr, "[window] direct GSdx surface %dx%d\n", w, h);
+                return true;
+            }
+        }
+        last_w = w;
+        last_h = h;
+        SDL_Delay(10);
+    }
+    SDL_VERSION(&info.version);
+    if (SDL_GetWindowWMInfo(g_window, &info) && info.subsystem == SDL_SYSWM_ANDROID && info.info.android.window) {
+        int w = 0, h = 0;
+        SDL_GetWindowSizeInPixels(g_window, &w, &h);
+        ps2::set_android_surface(info.info.android.window, w, h);
+        std::fprintf(stderr, "[window] direct GSdx surface %dx%d\n", w, h);
+        return true;
+    }
+    return false;
+}
+#endif
 
 bool attach_gpu() {
     if (std::getenv("PS2_SDL_RENDERER")) return false;
@@ -504,8 +769,15 @@ void poll_port(int port) {
         SDL_GameControllerClose(pad);
         g_pads[port] = pad = nullptr;
     }
-    if (port > 0 && plugged[port] != (pad != nullptr)) {
-        plugged[port] = pad != nullptr;
+    bool phys_connected = pad != nullptr;
+#ifdef __ANDROID__
+    const bool java_connected = g_android_pads[port].connected.load(std::memory_order_acquire);
+    phys_connected = phys_connected || java_connected;
+#else
+    const bool java_connected = false;
+#endif
+    if (port > 0 && plugged[port] != phys_connected) {
+        plugged[port] = phys_connected;
         ps2::set_pad_connected(port, plugged[port]);
     }
     std::uint16_t pressed = 0;
@@ -559,6 +831,20 @@ void poll_port(int port) {
         rx = axis(pad, SDL_CONTROLLER_AXIS_RIGHTX);
         ry = axis(pad, SDL_CONTROLLER_AXIS_RIGHTY);
     }
+#ifdef __ANDROID__
+    if (java_connected) {
+        const AndroidPadState &jp = g_android_pads[port];
+        pressed |= static_cast<std::uint16_t>(jp.buttons.load(std::memory_order_relaxed) & 0xFFFFu);
+        const std::uint8_t jlx = jp.lx.load(std::memory_order_relaxed);
+        const std::uint8_t jly = jp.ly.load(std::memory_order_relaxed);
+        if (lx == 0x80) lx = jlx;
+        if (ly == 0x80) ly = jly;
+        rx = jp.rx.load(std::memory_order_relaxed);
+        ry = jp.ry.load(std::memory_order_relaxed);
+        l2 = jp.l2.load(std::memory_order_relaxed);
+        r2 = jp.r2.load(std::memory_order_relaxed);
+    }
+#endif
     if (port == 0) {
         // Virtual on-screen buttons/sticks. Mask bits match the Button enum.
         pressed |= static_cast<std::uint16_t>(g_vpad_buttons.load(std::memory_order_relaxed) & 0xFFFFu);
@@ -590,17 +876,44 @@ void poll_port(int port) {
                                 (static_cast<std::uint64_t>(ly) << 40) | (static_cast<std::uint64_t>(l2) << 48) | (static_cast<std::uint64_t>(r2) << 56);
     if (state == last[port]) return;
     last[port] = state;
-    ps2::set_pad_pressure(8, l2, port);
-    ps2::set_pad_pressure(9, r2, port);
-    ps2::set_pad_buttons(pressed, port);
     if (ps2::g_options.invert_camera) {
         rx = static_cast<std::uint8_t>(255 - rx);
         ry = static_cast<std::uint8_t>(255 - ry);
     }
-    ps2::set_pad_axis(0, rx, port);
-    ps2::set_pad_axis(1, ry, port);
-    ps2::set_pad_axis(2, lx, port);
-    ps2::set_pad_axis(3, ly, port);
+    {
+        std::lock_guard<std::mutex> lock(g_pad_mtx);
+        ps2::set_pad_pressure(8, l2, port);
+        ps2::set_pad_pressure(9, r2, port);
+        ps2::set_pad_buttons(pressed, port);
+        ps2::set_pad_axis(0, rx, port);
+        ps2::set_pad_axis(1, ry, port);
+        ps2::set_pad_axis(2, lx, port);
+        ps2::set_pad_axis(3, ly, port);
+    }
+}
+
+// Touch input should reach the emulated pad immediately instead of waiting for
+// the render thread to run poll() (which can be busy submitting/presenting a
+// frame). When no physical gamepad is connected, apply the virtual pad state
+// directly from the Android UI thread. poll_port() still merges keyboard and
+// physical controllers and will simply confirm the same state on its next pass.
+void apply_virtual_pad_direct() {
+    if (g_menu_paused.load(std::memory_order_relaxed) || g_app_paused.load(std::memory_order_relaxed))
+        return;
+    if (physical_pad_connected(0)) return;
+    const std::uint16_t pressed = static_cast<std::uint16_t>(g_vpad_buttons.load(std::memory_order_relaxed) & 0xFFFFu);
+    const std::uint8_t vlx = g_vpad_lx.load(std::memory_order_relaxed);
+    const std::uint8_t vly = g_vpad_ly.load(std::memory_order_relaxed);
+    const std::uint8_t vrx = g_vpad_rx.load(std::memory_order_relaxed);
+    const std::uint8_t vry = g_vpad_ry.load(std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lock(g_pad_mtx);
+    ps2::set_pad_pressure(8, 0xFF, 0);
+    ps2::set_pad_pressure(9, 0xFF, 0);
+    ps2::set_pad_buttons(pressed, 0);
+    ps2::set_pad_axis(0, vrx, 0);
+    ps2::set_pad_axis(1, vry, 0);
+    ps2::set_pad_axis(2, vlx, 0);
+    ps2::set_pad_axis(3, vly, 0);
 }
 
 // Touch overlay buttons are merged into pad 0 as a raw button mask rather than
@@ -618,10 +931,10 @@ void poll_virtual_menu() {
     constexpr std::uint32_t kCombo = kSelect | kStart;
     if (!menu.is_open()) {
         if ((pressed & kCombo) && (current & kCombo) == kCombo) {
-            if (ps2::master_mode_active() && g_gpu_present) menu.open();
+            if (ps2::master_mode_active() && g_gpu_present && !g_direct_present) menu.open();
             return;
         }
-        if ((pressed & kSquare) && ps2::mode_select_active() && g_gpu_present) {
+        if ((pressed & kSquare) && ps2::mode_select_active() && g_gpu_present && !g_direct_present) {
             menu.open();
         }
         return;
@@ -664,7 +977,12 @@ void poll() {
             // release the swapchain before Android tears it down, or Adreno
             // loses the whole Vulkan device on the next submit.
             g_app_paused.store(true);
-            if (g_gpu_present) {
+            if (g_direct_present) {
+                ps2::set_android_surface(nullptr, 0, 0);
+                g_gpu_present = false;
+                g_need_reattach = true;
+                std::fprintf(stderr, "[window] background: direct GSdx surface detached\n");
+            } else if (g_gpu_present) {
                 ps2::detach_window();
                 g_gpu_present = false;
                 std::fprintf(stderr, "[window] background: surface detached\n");
@@ -688,13 +1006,13 @@ void poll() {
                 if ((sc == SDL_SCANCODE_BACKSPACE || sc == SDL_SCANCODE_RETURN) && !menu.is_open()) {
                     const Uint8 *ks = SDL_GetKeyboardState(nullptr);
                     if (ks[SDL_SCANCODE_BACKSPACE] && ks[SDL_SCANCODE_RETURN]) {
-                        if (ps2::master_mode_active()) {
-                            if (g_gpu_present) menu.open();
-                        } else {
+                        // Select+Start opens the Recomp Settings overlay in any
+                        // scene (not only Master Mode); on desktop it is the
+                        // main way to reach the settings while playing.
+                        if (g_gpu_present && !g_direct_present) menu.open();
 #ifdef PS2_DEV_BUILD
-                            menu.open_at("debug");
+                        else menu.open_at("debug");
 #endif
-                        }
                         handled = true;
                     }
                 }
@@ -722,9 +1040,9 @@ void poll() {
                     // pad (that made the joystick look dead).
                     if (menu.is_open()) { menu.back(); handled = true; }
                     else if (ps2::mode_select_active()) {
-                        if (g_gpu_present) {
+                        if (g_gpu_present && !g_direct_present) {
                             menu.open();
-                        } else {
+                        } else if (!g_direct_present) {
                             static bool warned = false;
                             if (!warned) {
                                 warned = true;
@@ -752,19 +1070,17 @@ void poll() {
             if (handled) continue;
         }
         if (e.type == SDL_CONTROLLERBUTTONDOWN) {
-            // Select+Start together opens the menu in Master Mode (no hint).
+            // Select+Start together opens the Recomp Settings menu in any
+            // scene while a WebGPU surface is available.
             if ((e.cbutton.button == SDL_CONTROLLER_BUTTON_BACK ||
                  e.cbutton.button == SDL_CONTROLLER_BUTTON_START) && !menu.is_open()) {
                 SDL_GameController *pad = g_pads[0];
                 if (pad && SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_BACK) &&
                     SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_START)) {
-                    if (ps2::master_mode_active()) {
-                        if (g_gpu_present) menu.open();
-                    } else {
+                    if (g_gpu_present && !g_direct_present) menu.open();
 #ifdef PS2_DEV_BUILD
-                        menu.open_at("debug");
+                    else menu.open_at("debug");
 #endif
-                    }
                     break;
                 }
             }
@@ -773,9 +1089,9 @@ void poll() {
                 if (menu.is_open()) {
                     menu.back();
                 } else if (ps2::mode_select_active()) {
-                    if (g_gpu_present) {
+                    if (g_gpu_present && !g_direct_present) {
                         menu.open();
-                    } else {
+                    } else if (!g_direct_present) {
                         static bool warned = false;
                         if (!warned) {
                             warned = true;
@@ -825,6 +1141,20 @@ void poll() {
             ps2::apply_fov();
             int w = 0, h = 0;
             SDL_GetWindowSizeInPixels(g_window, &w, &h);
+#ifdef __ANDROID__
+            // Do not derive the resolution class from the SDL window event size:
+            // on Android SDL can report the requested 1280x720 surface instead of
+            // the real 2340x1080 drawable, which used to change max upscale and
+            // trigger unwanted dynamic resolution drops. MainActivity supplies
+            // the physical display metrics through nativeSetScreenSize().
+            if (g_direct_present) {
+                SDL_SysWMinfo direct_info;
+                SDL_VERSION(&direct_info.version);
+                if (SDL_GetWindowWMInfo(g_window, &direct_info) && direct_info.subsystem == SDL_SYSWM_ANDROID &&
+                    direct_info.info.android.window)
+                    ps2::set_android_surface(direct_info.info.android.window, w, h);
+            }
+#endif
             ps2::resize_window(static_cast<std::uint32_t>(w), static_cast<std::uint32_t>(h));
             refresh_internal_scale();
             // Do not force the window back to the configured aspect here: the
@@ -843,22 +1173,33 @@ void poll() {
 #ifdef __ANDROID__
     if (g_need_reattach && !g_gpu_present && !std::getenv("PS2_SDL_RENDERER") &&
         !std::getenv("PS2_PRESENT_SOFTWARE")) {
-        SDL_SysWMinfo reconnect;
-        SDL_VERSION(&reconnect.version);
-        if (SDL_GetWindowWMInfo(g_window, &reconnect) && reconnect.info.android.window) {
-            g_gpu_present = attach_gpu();
-            if (g_gpu_present) {
+        if (g_direct_present) {
+            if (publish_android_surface(true)) {
+                g_gpu_present = true;
                 refresh_internal_scale();
                 g_need_reattach = false;
-                g_app_paused.store(false);
-                std::fprintf(stderr, "[window] foreground: surface reattached\n");
+                std::fprintf(stderr, "[window] foreground: direct GSdx surface reattached\n");
+            }
+        } else {
+            SDL_SysWMinfo reconnect;
+            SDL_VERSION(&reconnect.version);
+            if (SDL_GetWindowWMInfo(g_window, &reconnect) && reconnect.info.android.window) {
+                g_gpu_present = attach_gpu();
+                if (g_gpu_present) {
+                    refresh_internal_scale();
+                    g_need_reattach = false;
+                    std::fprintf(stderr, "[window] foreground: surface reattached\n");
+                }
             }
         }
     }
 #endif
-    // If the game leaves Mode Select while the menu is open (for example after
-    // an auto-transition), close it and release the masked controls.
+    if (g_direct_present && menu.is_open()) menu.close();
+#ifdef __ANDROID__
+    // Android's touch Recomp Settings is a separate native view. On the
+    // desktop/WebGPU overlay keep the menu open across scene transitions.
     if (menu.is_open() && !menu.debug_mode() && !ps2::recomp_menu_available()) menu.close();
+#endif
     // Hotplug watchdog: some drivers drop the controller without delivering a
     // removal event. Re-scan once a second so the pad cannot stay dead.
     static Uint32 last_pad_scan = 0;
@@ -953,25 +1294,21 @@ void present() {
     }
 }
 
-constexpr Uint32 kAudioBytesPerMs = 48 * 4;
+static void note_audio_queue() {
+    const unsigned q = static_cast<unsigned>(std::min<std::uint64_t>(audio_queued_frames(), 0xFFFFFFu));
+    unsigned mn = g_audio_q_min.load(std::memory_order_relaxed);
+    while (q < mn && !g_audio_q_min.compare_exchange_weak(mn, q, std::memory_order_relaxed)) {}
+    unsigned mx = g_audio_q_max.load(std::memory_order_relaxed);
+    while (q > mx && !g_audio_q_max.compare_exchange_weak(mx, q, std::memory_order_relaxed)) {}
+}
 
 void pace() {
     if (ps2::g_options.fps < 0) return;  // unlocked: run as fast as the host can
     const int target = ps2::g_options.pal ? 50 : 60;
     if (target <= 0) return;
-    // Pace the logical vblank (and therefore the presents) at the native rate.
-    // The old audio-only path allowed the emulation to run in bursts until
-    // 80 ms of sound was queued, which made the render thread present two or
-    // three frames back-to-back and then wait ~20 ms: the 1% low showed ~23 FPS
-    // even though the average was 60. Sleeping the remaining time every vblank
-    // keeps the cadence stable; the audio queue is only an underrun guard.
     const std::uint64_t frequency = SDL_GetPerformanceFrequency();
     std::uint64_t period = frequency / static_cast<std::uint64_t>(target);
 #ifdef __ANDROID__
-    // Run NTSC fields at the real display refresh (the panel's 60 Hz mode is
-    // 59.93 Hz on this device). Over time the 60.000 Hz constant drifted
-    // against the compositor, forcing one awkward 16/50 ms presentation every
-    // few seconds on 30 fps content. The 0.1% difference matches NTSC anyway.
     if (target == 60) {
         const double vsync_ms = ps2_vsync_period_ms();
         if (vsync_ms > 10.0 && vsync_ms < 25.0) {
@@ -981,21 +1318,80 @@ void pace() {
     }
 #endif
     const std::uint64_t now = SDL_GetPerformanceCounter();
-    if (!g_last) {
-        g_last = now;
-    } else if (now - g_last < period) {
+    if (!g_last) g_last = now;
+    if (now - g_last < period) {
         const std::uint64_t remain = period - (now - g_last);
         SDL_Delay(static_cast<Uint32>((remain * 1000u + frequency - 1u) / frequency));
         g_last += period;
     } else if (now - g_last > period * 2u) {
-        g_last = now;  // long stall (load/state): do not accumulate a backlog
+        g_last = now;
     } else {
         g_last += period;
     }
-    if (g_audio) {
-        // Keep a small safety margin against audio underruns. This no longer
-        // drives the frame cadence, only the maximum queue depth.
-        while (SDL_GetQueuedAudioSize(g_audio) > 60 * kAudioBytesPerMs) SDL_Delay(1);
+    if (g_audio_ready.load(std::memory_order_relaxed)) {
+        note_audio_queue();
+        constexpr std::uint64_t target_frames = 24ull * 48ull;
+        while (audio_queued_frames() > target_frames) SDL_Delay(1);
+        note_audio_queue();
+    }
+}
+
+
+// Sub-frame real-time pacing called from the emulation loop every ~4 ms of
+// emulated time. The deadline is derived from the emulated cycle count, so the
+// average PAL/NTSC field rate stays exact even with OS timer jitter; the audio
+// ring only has to bridge one short slice instead of a whole 20 ms field.
+void pace_slice(std::uint64_t emu) {
+    const std::uint64_t frequency = SDL_GetPerformanceFrequency();
+    const std::uint64_t now = SDL_GetPerformanceCounter();
+    const std::uint64_t slice_ticks = frequency / 250u;
+    if (!g_pace_anchor || emu < g_pace_emu0) {
+        g_pace_anchor = true;
+        g_pace_emu0 = emu;
+        g_pace_wall0 = now;
+        return;
+    }
+    const long double delta = static_cast<long double>(emu - g_pace_emu0) *
+                              static_cast<long double>(frequency) /
+                              static_cast<long double>(ps2::kEeClock);
+    const std::uint64_t target = g_pace_wall0 + static_cast<std::uint64_t>(delta + 0.5L);
+    // Pause, load or a long stall (>100 ms behind): do not accumulate a
+    // catch-up backlog.
+    if (target + 25u * slice_ticks < now) {
+        g_pace_emu0 = emu;
+        g_pace_wall0 = now;
+        return;
+    }
+    // The ring floor keeps audio ahead of the device callback while the
+    // 30 Hz game logic burst runs on one emulated slice; the cap stops any
+    // backlog from stacking up if emulation runs ahead. With the direct
+    // PipeWire stream the device asks for tiny (64-frame) buffers, so 14 ms is
+    // a safe cushion and keeps the total path around 20 ms.
+    double target_ms = 24.0;
+    double low_ms = 18.0;
+#if defined(__linux__) && defined(PS2_PIPEWIRE_AUDIO) && !defined(__ANDROID__)
+    if (g_pw_stream) {
+        target_ms = 18.0;
+        low_ms = 14.0;
+    }
+#endif
+    const std::uint64_t target_frames = static_cast<std::uint64_t>(std::max(0.0, target_ms) * 48.0);
+    const std::uint64_t low_frames = static_cast<std::uint64_t>(std::max(0.0, low_ms) * 48.0);
+    const bool audio = g_audio_ready.load(std::memory_order_relaxed);
+    if (audio && low_frames > 0 && audio_queued_frames() <= low_frames) return;  // generate now (never starve)
+    for (;;) {
+        const std::uint64_t w = SDL_GetPerformanceCounter();
+        if (w >= target) break;
+        if (audio && low_frames > 0 && audio_queued_frames() <= low_frames) return;
+        const std::uint64_t rem = target - w;
+        const std::uint64_t ns = (rem * 1000000000ull + frequency - 1u) / frequency;
+        if (ns <= 2000000ull) std::this_thread::sleep_for(std::chrono::nanoseconds(ns));
+        else std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    if (audio) {
+        note_audio_queue();
+        while (audio_queued_frames() > target_frames) SDL_Delay(1);
+        note_audio_queue();
     }
 }
 
@@ -1112,6 +1508,14 @@ double system_gpu_percent() {
 #ifdef __ANDROID__
     // Adreno exposes the GPU busy percentage through KGSL, e.g. "95 %".
     if (read_percent("/sys/class/kgsl/kgsl-3d0/gpu_busy_percentage", v)) return v;
+    // MediaTek/Mali kernels either deny the GED/devfreq counters or expose
+    // /sys/kernel/gpu/gpu_busy which can stay at 0% while the GPU is working.
+    // The GSdx backend measures real GPU time with Vulkan timestamp queries,
+    // so use that whenever the sysfs busy counter is unavailable.
+    {
+        const ps2::gs::gsdx_ipc::GpuStats gs = ps2::gs::gsdx_ipc::gpu_stats();
+        if (gs.valid) return std::clamp(static_cast<double>(gs.gpu_usage), 0.0, 100.0);
+    }
     if (read_percent("/sys/kernel/gpu/gpu_busy", v)) return v;
 #endif
     for (int i = 0; i < 4; ++i) {
@@ -1220,6 +1624,16 @@ void show_speed() {
     std::lock_guard<std::mutex> speed_lock(g_speed_mutex);
     static std::uint64_t start = 0, frames = 0;
     static double cpu_start = 0.0, gpu_start = 0.0;
+    if (g_speed_reset_pending.exchange(false)) {
+        // Resume after a pause/menu: restart the measurement window so the
+        // paused interval is not reported as a fake FPS drop.
+        start = 0;
+        frames = 0;
+        cpu_start = 0.0;
+        gpu_start = 0.0;
+        g_presents.exchange(0, std::memory_order_relaxed);
+        return;
+    }
     const std::uint64_t now = SDL_GetPerformanceCounter();
     if (!start) {
         start = now;
@@ -1231,7 +1645,6 @@ void show_speed() {
     if (seconds < 1.0) return;
     const double cpu = process_cpu_seconds(), gpu = ps2::gpu_busy_ms();
     char title[768];
-    const double queued = g_audio ? SDL_GetQueuedAudioSize(g_audio) / static_cast<double>(kAudioBytesPerMs) : 0.0;
     static unsigned long long scene_last = 0;
     static double vu_last = 0.0;
     const unsigned long long scene_total = ps2_scene_updates();
@@ -1240,7 +1653,7 @@ void show_speed() {
     const double vu_total = ps2::vu_thread_idle_ms();
     const double vu_idle = (vu_total - vu_last) / (seconds * 10.0);
     vu_last = vu_total;
-    (void)scene; (void)vu_idle; (void)queued;
+    (void)scene; (void)vu_idle;
     int win_w = 0, win_h = 0;
     SDL_GetWindowSize(g_window, &win_w, &win_h);
     const std::uint32_t iscale = ps2::internal_scale();
@@ -1257,7 +1670,11 @@ void show_speed() {
     logic_last = logic_total;
     const double frame_ms = render_fps > 0.0 ? 1000.0 / render_fps : 0.0;
     const double process_cpu = std::max(0.0, (cpu - cpu_start) / seconds * 100.0);
-    const double gs_busy = std::max(0.0, (gpu - gpu_start) / (seconds * 10.0));
+    const bool use_gsdx = ps2::gs::gsdx_ipc::active();
+    const ps2::gs::gsdx_ipc::GpuStats gs_gpu = ps2::gs::gsdx_ipc::gpu_stats();
+    const double gs_busy = (use_gsdx && gs_gpu.valid)
+                               ? std::clamp(static_cast<double>(gs_gpu.gpu_usage), 0.0, 100.0)
+                               : std::max(0.0, (gpu - gpu_start) / (seconds * 10.0));
     const double ram_mb = resident_mb();
     const double cpu_ghz = cpu_clock_ghz();
     char cpu_ghz_text[32] = {};
@@ -1272,7 +1689,6 @@ void show_speed() {
     const double sys_gpu = system_gpu_percent();
     double dev_ram_used = 0.0, dev_ram_total = 0.0;
     const bool have_dev_ram = system_ram_mb(dev_ram_used, dev_ram_total);
-    const bool use_gsdx = ps2::gs::gsdx_ipc::active();
     const int gsdx_up = ps2::gs::gsdx_ipc::active_upscale();
     const unsigned disp_scale = gsdx_up > 0 ? static_cast<unsigned>(gsdx_up) : iscale;
     std::snprintf(title, sizeof title,
@@ -1284,6 +1700,7 @@ void show_speed() {
                   win_w, win_h, pres_w, pres_h, cfg_w, cfg_h, iw, ih, disp_scale);
     SDL_SetWindowTitle(g_window, title);
     if (std::getenv("PS2_STATS")) std::fprintf(stderr, "[stats] %s\n", title);
+    log_audio_stats();
     {
         const unsigned out_w = pres_w ? pres_w : iw;
         const unsigned out_h = pres_h ? pres_h : ih;
@@ -1304,16 +1721,239 @@ void show_speed() {
 }
 
 void on_vblank() {
-    while (g_app_paused.load()) SDL_Delay(10);
+    while (g_app_paused.load() || g_menu_paused.load()) SDL_Delay(10);
     show_speed();
     poll();
     present();
     pace();
 }
 
+std::uint64_t audio_queued_frames() {
+    const std::uint64_t w = g_audio_wr.load(std::memory_order_acquire);
+    const std::uint64_t r = g_audio_rd.load(std::memory_order_acquire);
+    return w - r;
+}
+
 void queue_audio(const std::int16_t *samples, std::size_t frames) {
-    if (SDL_GetQueuedAudioSize(g_audio) > 500 * kAudioBytesPerMs) return;
-    SDL_QueueAudio(g_audio, samples, static_cast<Uint32>(frames * 4));
+    if (!g_audio_ready.load(std::memory_order_relaxed) || !g_audio_ring) return;
+    const std::uint64_t w = g_audio_wr.load(std::memory_order_relaxed);
+    const std::uint64_t r = g_audio_rd.load(std::memory_order_acquire);
+    if (w - r + frames > kAudioRingFrames) { g_audio_dropped_frames.fetch_add(frames, std::memory_order_relaxed); return; }
+    const std::uint64_t pos = w & kAudioRingMask;
+    const std::uint64_t first = std::min<std::uint64_t>(frames, kAudioRingFrames - pos);
+    std::memcpy(g_audio_ring + pos * 2, samples, static_cast<std::size_t>(first) * 4);
+    if (first < frames)
+        std::memcpy(g_audio_ring, samples + first * 2, static_cast<std::size_t>(frames - first) * 4);
+    g_audio_wr.store(w + frames, std::memory_order_release);
+}
+
+void audio_fill(std::int16_t *out, std::size_t want) {
+    const std::uint64_t w = g_audio_wr.load(std::memory_order_acquire);
+    const std::uint64_t r = g_audio_rd.load(std::memory_order_relaxed);
+    const std::size_t n = static_cast<std::size_t>(std::min<std::uint64_t>(want, w - r));
+    if (n) {
+        const std::uint64_t pos = r & kAudioRingMask;
+        const std::size_t first = static_cast<std::size_t>(std::min<std::uint64_t>(n, kAudioRingFrames - pos));
+        std::memcpy(out, g_audio_ring + pos * 2, first * 4);
+        if (first < n) std::memcpy(out + first * 2, g_audio_ring, (n - first) * 4);
+        g_audio_rd.store(r + n, std::memory_order_release);
+        const int volume = g_volume_percent.load(std::memory_order_relaxed);
+        if (volume != 100) {
+            const std::size_t samples = n * 2;
+            if (volume <= 0) {
+                std::memset(out, 0, samples * sizeof(std::int16_t));
+            } else {
+                for (std::size_t i = 0; i < samples; ++i)
+                    out[i] = static_cast<std::int16_t>((static_cast<int>(out[i]) * volume) / 100);
+            }
+        }
+    }
+    if (n < want) {
+        memset(out + n * 2, 0, (want - n) * 4);
+        g_audio_under_events.fetch_add(1, std::memory_order_relaxed);
+        g_audio_under_frames.fetch_add(want - n, std::memory_order_relaxed);
+    }
+}
+
+static inline void note_audio_cb(std::size_t frames) {
+    g_audio_offered.fetch_add(static_cast<std::uint64_t>(frames), std::memory_order_relaxed);
+    g_audio_cb_calls.fetch_add(1, std::memory_order_relaxed);
+    const unsigned u = static_cast<unsigned>(frames);
+    unsigned mn = g_audio_cb_min.load(std::memory_order_relaxed);
+    while (u < mn && !g_audio_cb_min.compare_exchange_weak(mn, u, std::memory_order_relaxed)) {}
+    unsigned mx = g_audio_cb_max.load(std::memory_order_relaxed);
+    while (u > mx && !g_audio_cb_max.compare_exchange_weak(mx, u, std::memory_order_relaxed)) {}
+}
+
+void SDLCALL audio_callback(void *, Uint8 *stream, int len) {
+    const std::size_t frames = static_cast<std::size_t>(len) / 4;
+    audio_fill(reinterpret_cast<std::int16_t *>(stream), frames);
+    note_audio_cb(frames);
+}
+
+#if defined(__linux__) && defined(PS2_PIPEWIRE_AUDIO) && !defined(__ANDROID__)
+static void pw_state_changed(void *, pw_stream_state, pw_stream_state state, const char *error) {
+    g_pw_stream_state.store(static_cast<int>(state), std::memory_order_release);
+    if (state == PW_STREAM_STATE_ERROR)
+        std::fprintf(stderr, "[audio] PipeWire stream error: %s\n", error ? error : "?");
+}
+
+// Real-time callback: no allocation, locks or I/O; just fill the mapped S16
+// buffer from the lock-free SPU2 ring.
+static void pw_process(void *) {
+    if (!g_pw_stream) return;
+    while (pw_buffer *b = pw_stream_dequeue_buffer(g_pw_stream)) {
+        spa_buffer *sb = b->buffer;
+        if (!sb || !sb->datas[0].data || !sb->datas[0].chunk) {
+            pw_stream_queue_buffer(g_pw_stream, b);
+            continue;
+        }
+        const std::uint32_t max_frames = sb->datas[0].maxsize / 4u;
+        std::uint32_t frames = b->requested > 0 ? static_cast<std::uint32_t>(b->requested) : max_frames;
+        if (frames > max_frames) frames = max_frames;
+        audio_fill(static_cast<std::int16_t *>(sb->datas[0].data), frames);
+        note_audio_cb(frames);
+        sb->datas[0].chunk->offset = 0;
+        sb->datas[0].chunk->stride = 4;
+        sb->datas[0].chunk->size = frames * 4u;
+        pw_stream_queue_buffer(g_pw_stream, b);
+    }
+}
+
+static bool open_pipewire_audio() {
+    const char *backend = std::getenv("PS2_AUDIO_BACKEND");
+    if (backend && std::strcmp(backend, "pipewire") != 0) return false;
+    pw_init(nullptr, nullptr);
+    pw_thread_loop *loop = pw_thread_loop_new("ps2run-audio", nullptr);
+    if (!loop) return false;
+    // A 64-frame (1.33 ms) graph quantum keeps both the PipeWire stream and the
+    // sink processing tiny; PulseAudio/SDL's 256-frame minimum added ~11 ms.
+    static constexpr const char *latency = "64/48000";
+    pw_properties *props = pw_properties_new(
+        PW_KEY_MEDIA_TYPE, "Audio",
+        PW_KEY_MEDIA_CATEGORY, "Playback",
+        PW_KEY_MEDIA_ROLE, "Game",
+        PW_KEY_APP_NAME, "ps2run",
+        PW_KEY_NODE_NAME, "ps2run",
+        PW_KEY_NODE_LATENCY, latency,
+        nullptr);
+    static const pw_stream_events events = [] {
+        pw_stream_events e{};
+        e.version = PW_VERSION_STREAM_EVENTS;
+        e.state_changed = pw_state_changed;
+        e.process = pw_process;
+        return e;
+    }();
+    std::uint8_t pod_buf[1024];
+    spa_pod_builder builder = SPA_POD_BUILDER_INIT(pod_buf, sizeof pod_buf);
+    spa_audio_info_raw info{};
+    info.format = SPA_AUDIO_FORMAT_S16_LE;
+    info.rate = 48000;
+    info.channels = 2;
+    info.position[0] = SPA_AUDIO_CHANNEL_FL;
+    info.position[1] = SPA_AUDIO_CHANNEL_FR;
+    const spa_pod *params[1];
+    params[0] = spa_format_audio_raw_build(&builder, SPA_PARAM_EnumFormat, &info);
+    pw_thread_loop_lock(loop);
+    g_pw_loop = loop;
+    g_pw_stream_state.store(PW_STREAM_STATE_UNCONNECTED, std::memory_order_relaxed);
+    g_pw_stream = pw_stream_new_simple(pw_thread_loop_get_loop(loop), "Audio Stream", props, &events, nullptr);
+    bool ok = false;
+    if (g_pw_stream &&
+        pw_stream_connect(g_pw_stream, PW_DIRECTION_OUTPUT, PW_ID_ANY,
+                          static_cast<pw_stream_flags>(PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS |
+                                                       PW_STREAM_FLAG_RT_PROCESS),
+                          params, 1) == 0) {
+        ok = true;
+    }
+    pw_thread_loop_unlock(loop);
+    if (!ok) {
+        if (g_pw_stream) { pw_stream_destroy(g_pw_stream); g_pw_stream = nullptr; }
+        g_pw_loop = nullptr;
+        pw_thread_loop_destroy(loop);
+        return false;
+    }
+    if (pw_thread_loop_start(loop) != 0) {
+        pw_thread_loop_lock(loop);
+        pw_stream_destroy(g_pw_stream); g_pw_stream = nullptr; g_pw_loop = nullptr;
+        pw_thread_loop_unlock(loop);
+        pw_thread_loop_destroy(loop);
+        return false;
+    }
+    // Wait until the stream is actually linked and running.
+    for (int i = 0; i < 500; ++i) {
+        const int st = g_pw_stream_state.load(std::memory_order_acquire);
+        if (st == PW_STREAM_STATE_STREAMING) {
+            std::fprintf(stderr, "[audio] PipeWire stream running (S16 48 kHz stereo, node.latency %s)\n", latency);
+            return true;
+        }
+        if (st == PW_STREAM_STATE_ERROR) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    std::fprintf(stderr, "[audio] PipeWire stream failed to start (state %d), using SDL\n",
+                 g_pw_stream_state.load(std::memory_order_acquire));
+    pw_thread_loop_stop(loop);
+    pw_thread_loop_lock(loop);
+    if (g_pw_stream) { pw_stream_destroy(g_pw_stream); g_pw_stream = nullptr; }
+    g_pw_loop = nullptr;
+    pw_thread_loop_unlock(loop);
+    pw_thread_loop_destroy(loop);
+    return false;
+}
+#endif
+
+#ifdef __ANDROID__
+aaudio_data_callback_result_t aaudio_callback(AAudioStream *, void *, void *audio_data, int32_t num_frames) {
+    if (num_frames > 0) {
+        audio_fill(static_cast<std::int16_t *>(audio_data), static_cast<std::size_t>(num_frames));
+        note_audio_cb(static_cast<std::size_t>(num_frames));
+    }
+    return AAUDIO_CALLBACK_RESULT_CONTINUE;
+}
+
+void aaudio_error(AAudioStream *, void *, aaudio_result_t error) {
+    std::fprintf(stderr, "[audio] AAudio error %d\n", static_cast<int>(error));
+}
+#endif
+
+static void log_audio_stats() {
+    if (!std::getenv("PS2_AUDIO_STATS")) return;
+    const std::uint64_t wr = g_audio_wr.load(std::memory_order_acquire);
+    const std::uint64_t rd = g_audio_rd.load(std::memory_order_acquire);
+    const std::uint64_t offered = g_audio_offered.load(std::memory_order_relaxed);
+    const double ring_ms = static_cast<double>(wr - rd) / 48.0;
+    const std::uint64_t under = g_audio_under_frames.exchange(0, std::memory_order_relaxed);
+    const std::uint64_t und_ev = g_audio_under_events.exchange(0, std::memory_order_relaxed);
+    const std::uint64_t drop = g_audio_dropped_frames.exchange(0, std::memory_order_relaxed);
+    const std::uint64_t cbs = g_audio_cb_calls.exchange(0, std::memory_order_relaxed);
+    const unsigned cmin = g_audio_cb_min.exchange(0xFFFFFFFFu, std::memory_order_relaxed);
+    const unsigned cmax = g_audio_cb_max.exchange(0, std::memory_order_relaxed);
+    const unsigned qmin = g_audio_q_min.exchange(0xFFFFFFFFu, std::memory_order_relaxed);
+    const unsigned qmax = g_audio_q_max.exchange(0, std::memory_order_relaxed);
+    double tail_ms = -1.0, dev_ms = -1.0, total_ms = -1.0;
+    int xr = -1;
+#ifdef __ANDROID__
+    if (g_aaudio) {
+        int64_t fpos = 0, tns = 0;
+        const aaudio_result_t tr = AAudioStream_getTimestamp(g_aaudio, CLOCK_MONOTONIC, &fpos, &tns);
+        struct timespec ts {};
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        const double now_ms = ts.tv_sec * 1e3 + ts.tv_nsec * 1e-6;
+        if (tr == AAUDIO_OK) {
+            dev_ms = static_cast<double>(static_cast<std::int64_t>(offered) - fpos) / 48.0;
+            // dev_ms + tail_ms is the time from handing a frame to AAudio until
+            // it is presented; ring_ms is the part still waiting in our ring.
+            tail_ms = static_cast<double>(tns) / 1e6 - now_ms;
+            total_ms = dev_ms + tail_ms + ring_ms;
+            xr = AAudioStream_getXRunCount(g_aaudio);
+        }
+    }
+#endif
+    std::fprintf(stderr, "[audio] ring %.1f (min %.1f max %.1f) dev %.1f tail %.1f total %.1f ms | cb %llu [%u..%u] und %llu/%llu drop %llu xr %d\n",
+                 ring_ms, qmin == 0xFFFFFFFFu ? -1.0 : qmin / 48.0, qmax / 48.0,
+                 dev_ms, tail_ms, total_ms,
+                 (unsigned long long)cbs, cmin == 0xFFFFFFFFu ? 0u : cmin, cmax,
+                 (unsigned long long)und_ev, (unsigned long long)under, (unsigned long long)drop, xr);
 }
 
 }
@@ -1346,6 +1986,19 @@ Java_com_nun5_recomp_MainActivity_nativePerf(JNIEnv *env, jclass) {
     return env->NewStringUTF(text.c_str());
 }
 
+// Returns the latest performance text regardless of PS2_OVERLAY (used by the
+// Android diagnostics watchdog even when the on-screen overlay is hidden).
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_nun5_recomp_MainActivity_nativePerfText(JNIEnv *env, jclass) {
+    std::string text;
+    {
+        std::lock_guard<std::mutex> lock(g_perf_mutex);
+        text = g_perf_text;
+    }
+    if (text.empty()) return nullptr;
+    return env->NewStringUTF(text.c_str());
+}
+
 // Called by TouchControlsView whenever a touch button/stick changes. Buttons
 // use the port-0 Button masks; axes are 0..255 with 0x80 centered.
 extern "C" JNIEXPORT void JNICALL
@@ -1358,7 +2011,198 @@ Java_com_nun5_recomp_MainActivity_nativeVirtualPad(JNIEnv *, jclass, jint button
     g_vpad_ly.store(clamp8(ly), std::memory_order_relaxed);
     g_vpad_rx.store(clamp8(rx), std::memory_order_relaxed);
     g_vpad_ry.store(clamp8(ry), std::memory_order_relaxed);
+    apply_virtual_pad_direct();
 }
+
+// Android physical gamepad state (already remapped to PS2 buttons/axes by
+// GamepadManager.java). port 0 = Jogador 1, port 1 = Jogador 2.
+extern "C" JNIEXPORT void JNICALL
+Java_com_nun5_recomp_GamepadManager_nativeGamepadState(JNIEnv *, jclass, jint port, jint buttons,
+                                                       jint lx, jint ly, jint rx, jint ry,
+                                                       jint l2, jint r2, jboolean connected) {
+#ifdef __ANDROID__
+    if (port < 0 || port > 1) return;
+    auto clamp8 = [](jint v) -> std::uint8_t {
+        return static_cast<std::uint8_t>(std::clamp(v, 0, 255));
+    };
+    AndroidPadState &p = g_android_pads[port];
+    p.buttons.store(static_cast<std::uint32_t>(buttons) & 0xFFFFu, std::memory_order_relaxed);
+    p.lx.store(clamp8(lx), std::memory_order_relaxed);
+    p.ly.store(clamp8(ly), std::memory_order_relaxed);
+    p.rx.store(clamp8(rx), std::memory_order_relaxed);
+    p.ry.store(clamp8(ry), std::memory_order_relaxed);
+    p.l2.store(clamp8(l2), std::memory_order_relaxed);
+    p.r2.store(clamp8(r2), std::memory_order_relaxed);
+    p.connected.store(connected != 0, std::memory_order_release);
+#else
+    (void)port; (void)buttons; (void)lx; (void)ly; (void)rx; (void)ry;
+    (void)l2; (void)r2; (void)connected;
+#endif
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_nun5_recomp_MainActivity_nativeSetVolume(JNIEnv *, jclass, jint percent) {
+    g_volume_percent.store(std::clamp(static_cast<int>(percent), 0, 100), std::memory_order_relaxed);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_nun5_recomp_MainActivity_nativeSetScreenSize(JNIEnv *, jclass, jint width, jint height) {
+    if (width > 0 && height > 0)
+        ps2::set_screen_size(static_cast<int>(width), static_cast<int>(height));
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_nun5_recomp_MainActivity_nativeSetMenuPaused(JNIEnv *, jclass, jboolean paused) {
+    const bool p = paused != 0;
+    g_menu_paused.store(p, std::memory_order_release);
+    g_speed_reset_pending.store(true, std::memory_order_relaxed);
+    if (g_audio) SDL_PauseAudioDevice(g_audio, p ? 1 : 0);
+    if (p) {
+        g_vpad_buttons.store(0, std::memory_order_relaxed);
+        if (!physical_pad_connected(0)) {
+            std::lock_guard<std::mutex> lock(g_pad_mtx);
+            ps2::set_pad_buttons(0, 0);
+            ps2::set_pad_axis(0, 0x80, 0);
+            ps2::set_pad_axis(1, 0x80, 0);
+            ps2::set_pad_axis(2, 0x80, 0);
+            ps2::set_pad_axis(3, 0x80, 0);
+        }
+    } else {
+        apply_virtual_pad_direct();
+    }
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_nun5_recomp_MainActivity_nativeSetAppPaused(JNIEnv *, jclass, jboolean paused) {
+    const bool p = paused != 0;
+    g_app_paused.store(p, std::memory_order_release);
+    g_speed_reset_pending.store(true, std::memory_order_relaxed);
+    if (g_audio) SDL_PauseAudioDevice(g_audio, p ? 1 : 0);
+    if (p) {
+        g_vpad_buttons.store(0, std::memory_order_relaxed);
+        if (!physical_pad_connected(0)) {
+            std::lock_guard<std::mutex> lock(g_pad_mtx);
+            ps2::set_pad_buttons(0, 0);
+            ps2::set_pad_axis(0, 0x80, 0);
+            ps2::set_pad_axis(1, 0x80, 0);
+            ps2::set_pad_axis(2, 0x80, 0);
+            ps2::set_pad_axis(3, 0x80, 0);
+        }
+    } else {
+        apply_virtual_pad_direct();
+    }
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_nun5_recomp_MainActivity_nativeApplyVideo(JNIEnv *, jclass, jint upscale, jint filter, jint aniso) {
+    ps2::set_android_video_settings(static_cast<int>(upscale), static_cast<int>(filter), static_cast<int>(aniso));
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_nun5_recomp_MainActivity_nativeApplyAspect(JNIEnv *env, jclass, jstring mode) {
+    const char *m = mode ? env->GetStringUTFChars(mode, nullptr) : nullptr;
+    const std::string value = (m && *m) ? m : "Auto";
+    if (m) env->ReleaseStringUTFChars(mode, m);
+    setenv("PS2_PRESENT_AR", value.c_str(), 1);
+    ps2::apply_fov();
+    ps2::set_android_aspect(value.c_str());
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_nun5_recomp_MainActivity_nativeApplyFpsMode(JNIEnv *, jclass, jboolean retime60) {
+    const bool on = retime60 != 0;
+    // Only move the presentation target when the retime toggle actually flips;
+    // a saved 60/120 choice from game_settings.ini must survive startup calls.
+    static bool last_on = ps2::retime_enabled();
+    ps2::set_retime(on, 0.5f);
+    if (on && !last_on) {
+        if (ps2::g_options.hz < 60) ps2::g_options.hz = 60;
+        if (ps2::g_options.fps < 60) ps2::g_options.fps = 60;
+    } else if (!on && last_on) {
+        if (ps2::g_options.hz == 60) ps2::g_options.hz = 30;
+        if (ps2::g_options.fps == 60) ps2::g_options.fps = 30;
+    }
+    last_on = on;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_nun5_recomp_MainActivity_nativeApplyFps(JNIEnv *, jclass, jint fps) {
+    const int v = std::clamp(static_cast<int>(fps), 1, 240);
+    ps2::g_options.fps = v;
+    ps2::g_options.hz = v;
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_nun5_recomp_MainActivity_nativeMaxUpscale(JNIEnv *, jclass) {
+    return static_cast<jint>(ps2::max_upscale_for_screen());
+}
+
+static std::string android_state_path() {
+    const char *base = std::getenv("PS2_APP_FILES_DIR");
+    if (!base || !*base) base = std::getenv("PS2_INTERNAL_FILES_DIR");
+    if (!base || !*base) return "states/naruto.ps2";
+    return std::string(base) + "/states/naruto.ps2";
+}
+
+static std::string android_state_path_jni(JNIEnv *env, jstring jpath) {
+    if (jpath && env) {
+        const char *p = env->GetStringUTFChars(jpath, nullptr);
+        std::string path = (p && *p) ? p : "";
+        if (p) env->ReleaseStringUTFChars(jpath, p);
+        if (!path.empty()) return path;
+    }
+    return android_state_path();
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_nun5_recomp_MainActivity_nativeSaveState(JNIEnv *, jclass) {
+    const std::string path = android_state_path();
+    std::error_code ec;
+    std::filesystem::create_directories(std::filesystem::path(path).parent_path(), ec);
+    ps2::request_save_state(path);
+    std::fprintf(stderr, "[menu] Android save state requested -> %s\n", path.c_str());
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_nun5_recomp_MainActivity_nativeSaveStateTo(JNIEnv *env, jclass, jstring jpath) {
+    const std::string path = android_state_path_jni(env, jpath);
+    std::error_code ec;
+    std::filesystem::create_directories(std::filesystem::path(path).parent_path(), ec);
+    ps2::request_save_state(path);
+    std::fprintf(stderr, "[menu] Android save state requested -> %s\n", path.c_str());
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_nun5_recomp_MainActivity_nativeLoadState(JNIEnv *, jclass) {
+    const std::string path = android_state_path();
+    ps2::request_load_state(path);
+    std::fprintf(stderr, "[menu] Android load state requested <- %s\n", path.c_str());
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_nun5_recomp_MainActivity_nativeLoadStateFrom(JNIEnv *env, jclass, jstring jpath) {
+    const std::string path = android_state_path_jni(env, jpath);
+    ps2::request_load_state(path);
+    std::fprintf(stderr, "[menu] Android load state requested <- %s\n", path.c_str());
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_nun5_recomp_MainActivity_nativeExitGame(JNIEnv *, jclass) {
+    ps2::halt("exit game");
+}
+#if defined(PS2_A64_RECOMP)
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_nun5_recomp_NativeRecompiler_nativePrecompile(JNIEnv *env, jclass, jstring publicDir, jstring internalDir) {
+    if (!publicDir || !internalDir) return JNI_FALSE;
+    const char *pub = env->GetStringUTFChars(publicDir, nullptr);
+    const char *in = env->GetStringUTFChars(internalDir, nullptr);
+    bool ok = false;
+    if (pub && in) ok = ps2::jit::a64_precompile(pub, in);
+    if (pub) env->ReleaseStringUTFChars(publicDir, pub);
+    if (in) env->ReleaseStringUTFChars(internalDir, in);
+    return ok ? JNI_TRUE : JNI_FALSE;
+}
+#endif
 #endif
 
 static bool create_game_window(bool fullscreen, int win_w, int win_h, bool exact, bool borderless) {
@@ -1420,7 +2264,15 @@ bool open_window(bool fullscreen, bool borderless) {
     // would destroy the ANativeWindow under the Vulkan swapchain.
     SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
 #endif
+#ifdef __ANDROID__
+    // Audio output is opened directly through AAudio below when available; the
+    // SDL audio subsystem is only initialized on the fallback path. Physical
+    // USB/Bluetooth pads are handled by GamepadManager.java with explicit
+    // device selection/remapping and pushed through nativeGamepadState().
+    if (SDL_Init(SDL_INIT_VIDEO) != 0) {
+#else
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMECONTROLLER) != 0) {
+#endif
         std::fprintf(stderr, "SDL: %s\n", SDL_GetError());
         return false;
     }
@@ -1481,18 +2333,77 @@ bool open_window(bool fullscreen, bool borderless) {
     ps2::g_options.hz = std::max(30, std::min(ps2::g_options.hz, 240));
     std::fprintf(stderr, "[window] display %d Hz, presentation cap %d Hz\n", g_display_hz, ps2::g_options.hz);
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "linear");
-    SDL_AudioSpec want{}, have{};
-    want.freq = 48000;
-    want.format = AUDIO_S16SYS;
-    want.channels = 2;
-    want.samples = 1024;
-    g_audio = SDL_OpenAudioDevice(nullptr, 0, &want, &have, 0);
-    if (g_audio) {
-        SDL_PauseAudioDevice(g_audio, 0);
+    g_audio_ring = static_cast<std::int16_t *>(std::malloc(kAudioRingFrames * 4));
+    g_audio_wr.store(0, std::memory_order_relaxed);
+    g_audio_rd.store(0, std::memory_order_relaxed);
+    g_audio_ready.store(false, std::memory_order_relaxed);
+#ifdef __ANDROID__
+    {
+        AAudioStreamBuilder *builder = nullptr;
+        AAudioStream *stream = nullptr;
+        if (AAudio_createStreamBuilder(&builder) == AAUDIO_OK && builder) {
+            AAudioStreamBuilder_setDirection(builder, AAUDIO_DIRECTION_OUTPUT);
+            AAudioStreamBuilder_setSampleRate(builder, 48000);
+            AAudioStreamBuilder_setChannelCount(builder, 2);
+            AAudioStreamBuilder_setFormat(builder, AAUDIO_FORMAT_PCM_I16);
+            AAudioStreamBuilder_setPerformanceMode(builder, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
+            AAudioStreamBuilder_setUsage(builder, AAUDIO_USAGE_GAME);
+            AAudioStreamBuilder_setDataCallback(builder, aaudio_callback, nullptr);
+            AAudioStreamBuilder_setErrorCallback(builder, aaudio_error, nullptr);
+            const aaudio_result_t r = AAudioStreamBuilder_openStream(builder, &stream);
+            AAudioStreamBuilder_delete(builder);
+            if (r == AAUDIO_OK && stream) {
+                const int32_t burst = AAudioStream_getFramesPerBurst(stream);
+                if (burst > 0)
+                    AAudioStream_setBufferSizeInFrames(stream, burst * 2);
+                if (AAudioStream_getFormat(stream) == AAUDIO_FORMAT_PCM_I16 &&
+                    AAudioStream_getChannelCount(stream) == 2 &&
+                    AAudioStream_getSampleRate(stream) == 48000 &&
+                    AAudioStream_requestStart(stream) == AAUDIO_OK) {
+                    g_aaudio = stream;
+                    std::fprintf(stderr, "[audio] AAudio opened: burst %d, capacity %d, size %d, usage %d\n",
+                                 burst, AAudioStream_getBufferCapacityInFrames(stream),
+                                 AAudioStream_getBufferSizeInFrames(stream), static_cast<int>(AAudioStream_getUsage(stream)));
+                } else {
+                    AAudioStream_close(stream);
+                }
+            } else {
+                std::fprintf(stderr, "[audio] AAudio open failed (%d), falling back to SDL\n", static_cast<int>(r));
+            }
+        }
+        if (g_aaudio) {
+            g_audio_ready.store(true, std::memory_order_release);
+            ps2::set_audio_sink(queue_audio);
+        }
+    }
+#endif
+#if defined(__linux__) && defined(PS2_PIPEWIRE_AUDIO) && !defined(__ANDROID__)
+    if (!g_audio_ready.load(std::memory_order_relaxed) &&
+        open_pipewire_audio()) {
+        g_audio_ready.store(true, std::memory_order_release);
         ps2::set_audio_sink(queue_audio);
     }
+#endif
+    if (!g_audio_ready.load(std::memory_order_relaxed)) {
+        if (SDL_InitSubSystem(SDL_INIT_AUDIO) != 0)
+            std::fprintf(stderr, "[audio] SDL audio init failed: %s\n", SDL_GetError());
+        SDL_AudioSpec want{}, have{};
+        want.freq = 48000;
+        want.format = AUDIO_S16SYS;
+        want.channels = 2;
+        want.samples = kAudioFrames;
+        want.callback = audio_callback;
+        g_audio = SDL_OpenAudioDevice(nullptr, 0, &want, &have, 0);
+        if (g_audio) {
+            SDL_PauseAudioDevice(g_audio, 0);
+            g_audio_ready.store(true, std::memory_order_release);
+            ps2::set_audio_sink(queue_audio);
+        }
+    }
+#ifndef __ANDROID__
     for (int i = 0; i < SDL_NumJoysticks(); ++i)
         if (SDL_IsGameController(i)) open_pad(i);
+#endif
     if (fullscreen) SDL_ShowCursor(SDL_DISABLE);
 
     auto &menu = ps2::menu::menu();
@@ -1529,6 +2440,10 @@ bool open_window(bool fullscreen, bool borderless) {
             const std::string path = state_file_path();
             ps2::request_load_state(path);
             std::fprintf(stderr, "[menu] load state requested <- %s\n", path.c_str());
+            return;
+        }
+        if (item.id == "add_jp_iso") {
+            run_add_jp_iso();
             return;
         }
         if (item.id == "exit_game") {
@@ -1598,10 +2513,36 @@ bool open_window(bool fullscreen, bool borderless) {
 }
 
 int run_window(const std::function<int()> &emulate) {
+#ifdef __ANDROID__
+    // Surface must be available before the embedded GSdx backend opens its
+    // Vulkan swapchain (direct mode); in the legacy path this is harmless.
+    publish_android_surface(true);
+#endif
     ps2::init_graphics();
     refresh_internal_scale();
+#ifdef __ANDROID__
+    g_direct_present = ps2::direct_present();
+    if (g_direct_present) {
+        g_gpu_present = true; // renders/presents through ps2::present_frame
+        std::fprintf(stderr, "[window] presenting through GSdx direct (no WebGPU)\n");
+    } else {
+        g_gpu_present = std::getenv("PS2_PRESENT_SOFTWARE") ? false : attach_gpu();
+        const bool gsdx_active = g_gpu_present && ps2::gs::gsdx_ipc::active();
+        std::fprintf(stderr, "[window] %s\n",
+                     g_gpu_present ? (gsdx_active ? "presenting through WebGPU surface (GS renderer: GSdx)"
+                                                  : "presenting through WebGPU")
+                                   : "presenting through SDL");
+    }
+#else
     g_gpu_present = std::getenv("PS2_PRESENT_SOFTWARE") ? false : attach_gpu();
-    std::fprintf(stderr, "[window] %s\n", g_gpu_present ? "presenting through WebGPU" : "presenting through SDL");
+    {
+        const bool gsdx_active = g_gpu_present && ps2::gs::gsdx_ipc::active();
+        std::fprintf(stderr, "[window] %s\n",
+                     g_gpu_present ? (gsdx_active ? "presenting through WebGPU surface (GS renderer: GSdx)"
+                                                  : "presenting through WebGPU")
+                                   : "presenting through SDL");
+    }
+#endif
     if (!g_gpu_present && std::getenv("PS2_PRESENT_SOFTWARE"))
         std::fprintf(stderr, "[menu] Graphic API=Software disables the Recomp Settings overlay; use Auto/Vulkan to open it\n");
     if (!g_gpu_present && !create_renderer()) return 1;
@@ -1614,20 +2555,15 @@ int run_window(const std::function<int()> &emulate) {
         return emulate();
     }
     ps2::g_options.on_vblank = [] {
-        int target = ps2::g_options.fps > 0 ? ps2::g_options.fps : ps2::g_options.hz;
-        if (ps2::g_options.hz > 0) target = std::min(target, ps2::g_options.hz);
+        // Backgrounded app or Recomp Settings open: pause emulation at the
+        // next vblank. Android's Java settings menu stays visible over the
+        // last presented frame while the emulated game is stopped.
+        while (g_app_paused.load(std::memory_order_relaxed) ||
+               g_menu_paused.load(std::memory_order_relaxed)) SDL_Delay(5);
+        int target = ps2::g_options.hz > 0 ? ps2::g_options.hz
+                   : (ps2::g_options.fps > 0 ? ps2::g_options.fps : (ps2::g_options.pal ? 50 : 60));
         target = std::max(target, 30);
         const int native = ps2::g_options.pal ? 50 : 60;
-        // Wait for the real-time frame slot BEFORE posting the present. The
-        // emulation can reach the vblank event early or late depending on how
-        // much CPU work the game did in that frame; sleeping afterwards let the
-        // presents land in pairs (2 ms then 25-33 ms apart). Aligning first
-        // makes the render thread receive one present per slot.
-        {
-            const auto t0 = std::chrono::steady_clock::now();
-            pace();
-            if (ps2::loop_stats_on()) ps2::note_pace_wait(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
-        }
         ps2::present_log_mark('S');
         // Logical vblanks stay native (the game keeps its normal speed); the
         // requested FPS only controls how many frames are PRESENTED. A 30 FPS
@@ -1651,6 +2587,7 @@ int run_window(const std::function<int()> &emulate) {
             if (ps2::loop_stats_on()) ps2::note_present_wait(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
         }
     };
+    ps2::g_options.on_pace = [](std::uint64_t emu) { pace_slice(emu); };
     if (!std::getenv("PS2_NO_RENDER_THREAD"))
         ps2::start_render_thread();
     if (!std::getenv("PS2_NO_VU_THREAD")) {
@@ -1691,6 +2628,10 @@ int run_window(const std::function<int()> &emulate) {
         auto next_present = std::chrono::steady_clock::now();
         while (!done.load()) {
             poll();
+            if (g_app_paused.load(std::memory_order_relaxed)) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(8));
+                continue;
+            }
             // The overlay renders on this thread: the menu object is only
             // touched here (the GS thread just uses the cached texture).
             const bool overlay = ps2::update_overlay();
@@ -1717,6 +2658,10 @@ int run_window(const std::function<int()> &emulate) {
     } else {
         while (!done.load()) {
             poll();
+            if (g_app_paused.load(std::memory_order_relaxed)) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(8));
+                continue;
+            }
             ps2::update_overlay();
             const auto rt0 = wait_stats ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             const auto r = ps2::render_pending(g_gpu_present, g_gpu_present ? none : copy, show_speed, budget());

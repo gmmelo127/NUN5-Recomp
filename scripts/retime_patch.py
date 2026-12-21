@@ -225,6 +225,79 @@ def patch_node_halfstep(GENERATED):
     return path.name
 
 
+def patch_scene_anim_timing(GENERATED):
+    """Scale PAL 25 Hz-compensated scene animation steps under NTSC logic.
+
+    The title intro and other MAX/animation scene nodes store a per-tick step
+    of 0x133/0x170 so their clips keep the authored 30 fps wall speed while
+    the PAL engine ticks at 25 Hz.  Under PC --ntsc the logic ticks at 30 Hz,
+    so those steps run 20% fast and drift ahead of the real-time audio stream.
+    Scale the compensated range by 25/30 in ps2::scene_anim_step(), keeping
+    the original delta in note_scene_delta() for scene/retime detection.
+    """
+    path = GENERATED / "unit_002F.cpp"
+    if not path.exists():
+        return None
+    text = path.read_text()
+    if "ps2::scene_anim_step" in text:
+        return "already"
+    needle = "        ps2::note_scene_delta(c.r[5].w[0]);\n"
+    if needle not in text:
+        return None
+    line = "        set32(c.r[5], ps2::scene_anim_step(c.r[4].w[0], c.r[5].w[0]));\n"
+    text = text.replace(needle, needle + line, 1)
+    decl = "namespace ps2 { std::uint32_t scene_anim_step(std::uint32_t obj, std::uint32_t step); }\n"
+    if decl not in text:
+        if '#include "units.hpp"\n' not in text:
+            return None
+        text = text.replace('#include "units.hpp"\n', '#include "units.hpp"\n' + decl, 1)
+    path.write_text(text)
+    return path.name
+
+
+def patch_actor_anim_timing(GENERATED):
+    """Scale the PAL actor animation frame accumulator (unit_002E entry 218).
+
+    The PC build uses 30 fps CCS streams ported from the NTSC-J ISO, matching
+    the native 30 Hz logic rate.  Replace the engine's signed-byte frame
+    accumulator at 0x001B8FFC with ps2::anim_step_accum(), which keeps the
+    original behaviour at 30 Hz and applies an exact 1/2 step during the 60 Hz
+    retime (two logic updates per field).
+    """
+    path = GENERATED / "unit_002E.cpp"
+    if not path.exists():
+        return None
+    text = path.read_text()
+    if "ps2::anim_step_accum" in text:
+        return "already"
+    old = (
+        "L_001B8FFC:\n"
+        "    c.r[4].sd[0] = static_cast<std::int16_t>(ld16((c.r[18].w[0] + 158u)));\n"
+        "    c.r[3].sd[0] = static_cast<std::int16_t>(ld16((c.r[18].w[0] + 156u)));\n"
+        "    set32(c.r[3], c.r[4].w[0] + c.r[3].w[0]);\n"
+        "    st16((c.r[18].w[0] + 158u), static_cast<std::uint16_t>(c.r[3].w[0]));\n"
+        "    c.r[3].sd[0] = static_cast<std::int16_t>(ld16((c.r[18].w[0] + 158u)));\n"
+        "    set32(c.r[5], static_cast<std::uint32_t>(static_cast<std::int32_t>(c.r[3].w[0]) >> 8));\n"
+        "    c.r[3].d[0] = c.r[3].d[0] << 56;\n"
+        "    c.r[3].d[0] = static_cast<std::uint64_t>(c.r[3].sd[0] >> 56);\n"
+        "    st16((c.r[18].w[0] + 158u), static_cast<std::uint16_t>(c.r[3].w[0]));"
+    )
+    new = (
+        "L_001B8FFC:\n"
+        "    set32(c.r[5], ps2::anim_step_accum(c.r[18].w[0], static_cast<std::int32_t>(static_cast<std::int16_t>(ld16((c.r[18].w[0] + 156u))))));"
+    )
+    if old not in text:
+        return None
+    decl = "namespace ps2 { std::uint32_t anim_step_accum(std::uint32_t actor, std::int32_t step); }\n"
+    if decl not in text:
+        if '#include "units.hpp"\n' not in text:
+            return None
+        text = text.replace('#include "units.hpp"\n', '#include "units.hpp"\n\n' + decl, 1)
+    text = text.replace(old, new, 1)
+    path.write_text(text)
+    return path.name
+
+
 CUTSCENE_GATES = {
     # ADV 2D sprite layer (background pan / ADV layers): runs once per logic
     # tick, so the retime would play it at 2x. Hold it on the extra tick.
@@ -749,6 +822,8 @@ def main():
     velocity = patch_velocity(GENERATED)
     node_times = patch_node_times(GENERATED)
     anim_step = patch_anim_step(GENERATED)
+    node_scene_anim = patch_scene_anim_timing(GENERATED)
+    actor_anim = patch_actor_anim_timing(GENERATED)
     node_halfstep = patch_node_halfstep(GENERATED)
     cutscene_ticks = patch_cutscene_ticks(GENERATED)
     image_timer = patch_image_timer(GENERATED)
@@ -774,6 +849,14 @@ def main():
         print("[retime] animation step already gated to the content rate")
     elif anim_step:
         print(f"[retime] gated the animation step to the content rate in {anim_step}")
+    if actor_anim == "already":
+        print("[retime] PAL actor animation timing already scaled")
+    elif actor_anim:
+        print(f"[retime] scaled the PAL actor animation accumulator in {actor_anim}")
+    if node_scene_anim == "already":
+        print("[retime] PAL scene animation step already scaled")
+    elif node_scene_anim:
+        print(f"[retime] scaled the PAL scene animation step in {node_scene_anim}")
     if face_timer:
         print(f"[retime] gated the face/expression timer (eyes+mouth) in {', '.join(face_timer)}")
     if image_timer:

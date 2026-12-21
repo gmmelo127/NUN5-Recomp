@@ -9,6 +9,7 @@ namespace ps2::vu::jit {
 
 int mode();
 ProgramFn compile(const std::uint8_t *code, std::uint32_t entry);
+ProgramFn compile_vu0(const std::uint8_t *code, std::uint32_t entry);
 
 extern bool g_dry;
 extern std::int64_t g_escape;

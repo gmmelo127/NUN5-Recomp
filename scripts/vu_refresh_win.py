@@ -47,6 +47,9 @@ def main():
     vurecomp = TOOLS / ("vurecomp" + suffix())
     if not vurecomp.is_file():
         return 0
+    # New builds precompile VU1/VU0 directly from the ELF (see port_win.py).
+    if (GEN / "vu_auto_table.cpp").is_file():
+        return 0
     manifest = VU / ".manifest"
     now = stamp()
     if manifest.is_file() and manifest.read_text().strip() == now:

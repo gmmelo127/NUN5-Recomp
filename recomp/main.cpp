@@ -297,6 +297,13 @@ int main(int argc, char **argv) {
                 const std::uint32_t t = i.jump_target();
                 if ((f == Flow::Jump || f == Flow::Call) && t >= program.base && t < program.end && !program.entries.count(t)) called_out.insert(t);
             }
+            // Function-pointer tables stored in the window/payload image also
+            // name entry points in the main program.
+            for (std::uint32_t at = 0; at + 4 <= o.size; at += 4) {
+                const std::uint32_t v = word_at(o, at);
+                if (v >= program.base && v < program.end && (v & 3u) == 0 && program.is_code(v))
+                    called_out.insert(v);
+            }
         }
         // Window code jumps into the program at places the program may reach
         // only through pointers, if at all: entry points of it all the same.

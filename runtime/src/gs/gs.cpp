@@ -57,84 +57,40 @@ std::atomic<std::uint64_t> g_fmv_capture_frame{0};
 // line at every strip boundary (PCSX2 solves this with a software renderer for
 // FMVs; native hardware sampling is the equivalent and only affects the video).
 static int desired_upscale() {
-    // Diagnostic override for experiments (1-8); not a user setting.
+    // Internal raster is capped to the physical display: never larger than
+    // the screen, and never auto-downscaled while playing (no dynamic
+    // resolution / adaptive fallback).
+    const int max_up = gsdx_ipc::max_upscale_for_screen();
+    int up = 0;
     if (const char *forced = std::getenv("PS2_GS_UPSCALE")) {
         const int v = std::atoi(forced);
-        if (v >= 1 && v <= 8) return v;
+        if (v >= 1) up = v;
     }
-    // PCSX2 native-scale factors: 2x=720p, 3x=1080p, 4x=1440p, 6x=4K.
-    // Use the height that can actually reach the display: on a 1080p phone
-    // a 1440p/4K setting still presents at ~1080p, so rendering internally
-    // at 4x/6x only burns GPU time (rendering 3x is enough for that output).
-    int out_h = g_options.out_height;
+    if (up <= 0) {
+        const int pref = gsdx_ipc::upscale_preference();
+        if (pref > 0) {
+            up = pref;
+        } else if (max_up > 0) {
+            up = max_up;
+        } else {
+            // Desktop/no-screen fallback (kept for native tests): map the
+            // configured height to PCSX2 native-scale factors.
+            int out_h = g_options.out_height;
 #ifdef PS2_GPU
-    out_h = gpu::effective_upscale_height();
+            out_h = gpu::effective_upscale_height();
 #endif
-    int up = out_h >= 2160 ? 6 : out_h >= 1440 ? 4
-             : out_h >= 1080 ? 3 : out_h >= 720 ? 2 : 1;
-    // Opt-in fallback: render the FMV at native scale (no strip seams, but the
-    // video is softer). Off by default; the sampling fix keeps the upscale.
+            up = out_h >= 2160 ? 6 : out_h >= 1440 ? 4
+                 : out_h >= 1080 ? 3 : out_h >= 720 ? 2 : 1;
+        }
+    }
+    // Explicit preference may intentionally exceed the screen (the Android
+    // menu marks such presets as "acima da tela"); only Auto is capped.
+    // Opt-in fallback for FMV native scale (not dynamic).
     static const bool fmv_native = std::getenv("PS2_FMV_NATIVE") != nullptr;
     const std::uint64_t f = ps2::frame_count();
     if (fmv_native && up > 1 && g_fmv_frame != ~0ull && f >= g_fmv_frame && f - g_fmv_frame <= 20)
         up = 1;
-    // Adaptive safety valve for weaker GPUs (e.g. entry-level Mali/Adreno):
-    // if the GSdx helper cannot finish a capture within the present interval
-    // (frame requests are being skipped by backpressure), step the internal
-    // upscale down and keep the configured output resolution. Capable devices
-    // Capable GPUs have 0% skipped requests and stay at the native factor.
-    if (up > 1 && gsdx_ipc::active()) {
-        static int cap = 8;
-        static int last_target = -1;
-        static int last_w = -1, last_h = -1, last_eff_h = -1;
-        static bool started = false;
-        static int overload_windows = 0;
-        static std::chrono::steady_clock::time_point next_sample;
-        static std::uint64_t last_req = 0, last_skip = 0;
-        const auto now = std::chrono::steady_clock::now();
-        if (!started || up != last_target || g_options.out_width != last_w ||
-            g_options.out_height != last_h || out_h != last_eff_h) {
-            started = true;
-            last_target = up;
-            last_w = g_options.out_width;
-            last_h = g_options.out_height;
-            last_eff_h = out_h;
-            cap = 8;
-            overload_windows = 0;
-            next_sample = now + std::chrono::seconds(4);
-            const auto p = gsdx_ipc::frame_pressure();
-            last_req = p.requests;
-            last_skip = p.skipped;
-        } else if (now >= next_sample) {
-            const auto p = gsdx_ipc::frame_pressure();
-            const std::uint64_t dreq = p.requests - last_req;
-            const std::uint64_t dskip = p.skipped - last_skip;
-            last_req = p.requests;
-            last_skip = p.skipped;
-            next_sample = now + std::chrono::seconds(1);
-            if (dreq >= 5) {
-                if (dskip * 5 > dreq) {
-                    if (++overload_windows >= 2) {
-                        overload_windows = 0;
-                        const int cur = std::min(up, cap);
-                        if (cur > 1) {
-                            cap = cur - 1;
-                            std::fprintf(stderr, "[gsdx] adaptive upscale %d -> %d (skipped %llu/%llu requests)\n",
-                                         cur, cap, (unsigned long long)dskip, (unsigned long long)dreq);
-                            next_sample = now + std::chrono::seconds(2);
-                            const auto np = gsdx_ipc::frame_pressure();
-                            last_req = np.requests;
-                            last_skip = np.skipped;
-                        }
-                    }
-                } else {
-                    overload_windows = 0;
-                }
-            }
-        }
-        up = std::min(up, cap);
-    }
-    return up;
+    return std::clamp(up, 1, 8);
 }
 std::atomic<std::uint64_t> g_backend_gif_bytes{0};
 std::uint64_t g_backend_gif_bytes_seen = 0;
@@ -458,10 +414,25 @@ void feed_image(const std::uint8_t *data, std::size_t bytes) {
                 const std::uint32_t page = page_address(dbp, dbw, x, y, 64, 32);
                 constexpr std::uint32_t mask = kMemorySize - 1u;
                 const std::uint8_t *src = data + i * 4;
-                for (std::uint32_t k = 0; k < chunk; ++k) {
+                // PSMCT32 pairs (x even, x+1) are 8 contiguous bytes at an
+                // 8-byte aligned offset, so copy two pixels per iteration.
+                const std::uint32_t xoff = x & 63u;
+                std::uint32_t k = 0;
+                if ((xoff & 1u) && k < chunk) {
                     std::uint32_t v;
                     std::memcpy(&v, src + k * 4, 4);
-                    std::memcpy(g_memory + ((page + off[(x + k) & 63u]) & mask), &v, 4);
+                    std::memcpy(g_memory + ((page + off[(xoff + k) & 63u]) & mask), &v, 4);
+                    ++k;
+                }
+                for (; k + 1 < chunk; k += 2) {
+                    std::uint64_t pair;
+                    std::memcpy(&pair, src + k * 4, 8);
+                    std::memcpy(g_memory + ((page + off[(xoff + k) & 63u]) & mask), &pair, 8);
+                }
+                if (k < chunk) {
+                    std::uint32_t v;
+                    std::memcpy(&v, src + k * 4, 4);
+                    std::memcpy(g_memory + ((page + off[(xoff + k) & 63u]) & mask), &v, 4);
                 }
             } else {
                 for (std::uint32_t k = 0; k < chunk; ++k) {
@@ -1111,11 +1082,16 @@ void fmv_store_strip(const State &s) {
         for (int y = 0; y < kFmvH; y++) {
             const std::uint32_t page = (base_page + (static_cast<std::uint32_t>(y) >> 5) * 8192u) & mask;
             const std::uint32_t *off = g_off32[y & 31];
-            std::uint32_t *dst = g_fmv_raster.data() + static_cast<std::size_t>(y) * kFmvW + n * 64;
-            for (int x = 0; x < 64; x++) {
-                std::uint32_t v;
-                std::memcpy(&v, g_memory + ((page + off[x]) & mask), 4);
-                dst[x] = v | 0xFF000000u;
+            std::uint8_t *dst = reinterpret_cast<std::uint8_t *>(
+                g_fmv_raster.data() + static_cast<std::size_t>(y) * kFmvW + n * 64);
+            // Each even/odd x pair is 8 contiguous, 8-byte aligned bytes in
+            // PSMCT32 (see build_tables): copy both pixels in one 64-bit move.
+            constexpr std::uint64_t kOpaque = 0xFF000000FF000000ull;
+            for (int x = 0; x < 64; x += 2) {
+                std::uint64_t pair;
+                std::memcpy(&pair, g_memory + ((page + off[x]) & mask), 8);
+                pair |= kOpaque;
+                std::memcpy(dst + x * 4, &pair, 8);
             }
         }
         if (g_fmv_time.enabled) {
@@ -1277,9 +1253,15 @@ void init() {
     }
 #endif
 #ifdef PS2_GPU
+    const bool direct_gsdx = gsdx_ipc::direct_present();
     const char *backend = std::getenv("PS2_GS");
     const gpu::Mode wanted = !backend || std::strcmp(backend, "gpu") == 0 ? gpu::Mode::primary : std::strcmp(backend, "both") == 0 ? gpu::Mode::mirror : gpu::Mode::off;
-    if (wanted != gpu::Mode::off && !gpu::init(wanted)) std::fprintf(stderr, "[gs] WebGPU unavailable, using the software renderer\n");
+    // Direct Android GSdx owns the SurfaceView swapchain and presents every
+    // frame itself; the internal WebGPU device/presenter is not initialized.
+    if (direct_gsdx)
+        std::fprintf(stderr, "[gs] Android direct GSdx presentation: WebGPU device skipped\n");
+    else if (wanted != gpu::Mode::off && !gpu::init(wanted))
+        std::fprintf(stderr, "[gs] WebGPU unavailable, using the software renderer\n");
 #endif
 }
 
@@ -2237,6 +2219,15 @@ bool present(int mode) { return present(display_regs(), mode); }
 
 bool present(const DisplayRegs &r, int mode) {
     frame_maintenance();
+    if (gsdx_ipc::active() && gsdx_ipc::direct_present()) {
+        // GSdx presents to the Android SurfaceView through its own Vulkan
+        // swapchain. The recomp just advances the backend at each presented
+        // frame: no GPU readback, no shared-memory copy, no WebGPU blit.
+        gsdx_ipc::set_upscale(desired_upscale());
+        gsdx_ipc::set_filter(g_options.filter < 0 ? 2 : g_options.filter == 0 ? 0 : 1, g_options.aniso);
+        gsdx_ipc::send_vsync(r.field != 0);
+        return true;
+    }
 #ifdef PS2_GPU
     if (!gpu::has_surface()) return false;
     if (gsdx_ipc::active()) {
@@ -2575,10 +2566,15 @@ void start_thread() { queue::render().start(32u << 20); }
 void shutdown_graphics() { gsdx_ipc::stop(); }
 
 void post_present(int mode) {
+    // Never stall emulation (and the SPU2/audio stream) waiting for the render
+    // thread/GPU: if two presents are already pending, coalesce this one. The
+    // next posted present carries the latest display registers, so a GPU hitch
+    // drops a video frame instead of causing an audio underrun.
+    const std::uint32_t done = g_presented.load(std::memory_order_acquire);
+    if (g_posted_presents - done > 2) return;
     const DisplayRegs regs = display_regs();
     queue::post(queue::kPresent, static_cast<std::uint32_t>(mode), 0, &regs, sizeof regs);
     ++g_posted_presents;
-    for (std::uint32_t done = g_presented.load(); g_posted_presents - done > 2; done = g_presented.load()) queue::wait(g_presented, done);
 }
 
 // Diagnostic split of the render thread: time draining GS commands vs time in

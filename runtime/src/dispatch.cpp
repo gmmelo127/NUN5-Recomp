@@ -2,6 +2,9 @@
 
 #include "ps2/generated.hpp"
 #include "ps2/system.hpp"
+#ifdef PS2_A64_RECOMP
+#include "jit/a64_runtime.hpp"
+#endif
 
 #include <bit>
 #include <cstdlib>
@@ -17,6 +20,8 @@
 namespace ps2 {
 
 extern "C" void ps2_note_scene_update();
+extern bool g_host_read_suppress;
+namespace { struct HostReadGuard { bool prev; HostReadGuard() : prev(g_host_read_suppress) { g_host_read_suppress = true; } ~HostReadGuard() { g_host_read_suppress = prev; } }; }
 
 namespace {
 
@@ -213,6 +218,7 @@ bool module_has_entry(const ModuleInfo &m, std::uint32_t pc, std::uint32_t base)
 }
 
 const Instance *instance_for(std::uint32_t pc) {
+    HostReadGuard host_guard;
     // Validação de PC: rejeitar valores extremamente inválidos
     if (pc < 0x1000) {
         std::fprintf(stderr, "[ee] PC inválido 0x%08X detectado\n", pc);
@@ -446,6 +452,20 @@ void dispatch(Cpu &c, std::uint32_t, std::uint32_t depth) {
                 return;
             }
         }
+#ifdef PS2_A64_RECOMP
+        if (ps2::jit::a64_lazy_compile(pc)) {
+            if (const Instance *m = instance_for(pc)) {
+                const std::uint32_t base = m->base;
+                const UnitInfo *mu = module_unit(*m->module, pc - base);
+                const std::uint16_t entry = mu ? mu->entries[(pc - base - mu->base) >> 2] : 0;
+                if (entry) {
+                    c.base = base;
+                    mu->function(c, entry, depth);
+                    return;
+                }
+            }
+        }
+#endif
         record_miss(pc, c.r[31].w[0]);
         // Exploration mode: pretend the unknown function returned 0 and
         // continue after the call. This lets one headless run discover many

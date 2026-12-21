@@ -21,6 +21,11 @@ void run(int unit, std::uint32_t address);
 // VU1 entry address of the program currently executing (diagnostic).
 std::uint32_t current_entry();
 void *current_fn();
+// Register one precompiled native VU1 entry key (on-device AOT cache).
+void register_aot_key(std::uint64_t key, void (*fn)(Vu0Regs &, std::uint8_t *));
+void register_aot_vu0_key(std::uint64_t key, void (*fn)(Vu0Regs &, std::uint8_t *));
+void set_current_entry0(std::uint32_t pc);
+std::uint32_t current_entry0();
 // PS2_VU_BATCH_LOG diagnostic: vertices uploaded by VIF1 since the last entry.
 void note_vif_words(std::uint32_t words, std::uint32_t cmd);
 // PS2_VU_BATCH_LOG/TRI_SEQ diagnostic: bit 15 of the w of a V4 element sent by

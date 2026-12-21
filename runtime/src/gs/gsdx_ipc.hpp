@@ -54,9 +54,29 @@ struct FramePressure {
 };
 FramePressure frame_pressure();
 
+// Hardware GPU timings measured by the GSdx backend (Vulkan timestamp queries)
+// and published through gs_stats.txt; valid=false when the backend is inactive
+// or the device has no working timestamp queries.
+struct GpuStats {
+    bool valid = false;
+    float gpu_usage = 0.0f; // percent of the last measurement window
+    float gpu_ms = 0.0f;    // average GPU time per presented frame
+};
+GpuStats gpu_stats();
+
 void stop();
 
 bool active();
+
+// Android experimental direct presentation: the backend library runs in the
+// app process and presents on the app's SurfaceView through its own GSdx
+// Vulkan swapchain (no WebGPU presenter, no GPU->CPU readback).
+bool direct_present();
+void set_android_surface(void* window, int width, int height);
+void set_screen_size(int width, int height);
+int max_upscale_for_screen();
+void set_upscale_preference(int multiplier);
+int upscale_preference();
 
 // Sends one raw GIF transfer (path 1..3) exactly as it arrived from the game.
 void send_gif(int path, const std::uint8_t *data, std::uint32_t qwc);
@@ -85,6 +105,8 @@ void set_upscale(int multiplier);
 int active_upscale();
 // Texture filtering (PCSX2 BiFiltering value) and anisotropic filtering.
 void set_filter(int filter, int aniso);
+// PCSX2 AspectRatioType code + custom ratio for 32:9 (code 8).
+void set_aspect(int code, float custom_ratio);
 
 // Mirrors a privileged GS register write (PMODE, DISPFB, DISPLAY, ...).
 void send_priv(std::uint32_t address, std::uint64_t value);

@@ -1,4 +1,5 @@
 #include "vu_micro.hpp"
+#include "vu_arena.hpp"
 
 #include "gs/gif.hpp"
 #include "vif.hpp"
@@ -25,7 +26,13 @@
 #include <unordered_set>
 #include <vector>
 
+#if defined(PS2_A64_RECOMP) && defined(__aarch64__) && !defined(__EMSCRIPTEN__)
+#define PS2_VU_NATIVE_ONLY 1
+#endif
+
 namespace ps2::vu {
+
+Kick g_vu1_kick;
 
 namespace {
 
@@ -42,10 +49,11 @@ struct Unit {
     const std::uint16_t *branch_vi = nullptr;
 };
 
-Vu0Regs g_vu1;
+Vu0Regs &g_vu1 = *static_cast<Vu0Regs *>(vu_arena_regs());
 std::uint32_t g_generation[2] = {1, 1};
 std::uint32_t g_top = 0, g_itop = 0;
 
+#ifndef PS2_VU_NATIVE_ONLY
 struct QDelay {
     std::uint32_t generation = 0, value = 0;
 };
@@ -74,6 +82,7 @@ std::uint32_t q_delay_of(const Unit &u, std::uint32_t pc, std::uint32_t latency)
     return d.value;
 }
 
+#endif
 std::uint64_t g_reported = 0;
 bool g_reference_dry = false;
 
@@ -82,6 +91,7 @@ Unit unit_of(int n) {
     return Unit{&g_vu1, g_vu1_code, g_vu1_mem, 16383u, 1024u, g_vu1.tpc};
 }
 
+#ifndef PS2_VU_NATIVE_ONLY
 struct UpperOut {
     int target = -1;
     Reg128 value{};
@@ -428,6 +438,7 @@ void commit(Vu0Regs &r, const UpperOut &o) {
     if (o.flags) set_flags(r, o.value, o.dest);
 }
 
+#endif
 std::uint8_t *qword(Unit &u, std::uint32_t index) {
     return u.data + (index & (u.data_qwords - 1)) * 16;
 }
@@ -493,129 +504,38 @@ void flush_batch() {
 // unconditionally cost a heap allocation plus a push_back per vertex on every
 // kick (thousands of them per frame).
 const bool g_kick_wanted = std::getenv("PS2_KICK_W") != nullptr;
+std::vector<unsigned> g_kick_w_words;
 
-void xgkick(Unit &u, std::uint32_t address) {
-    if (g_reference_dry) return;
-    {
-        // PS2_REDIRECT_KICK=entry:from:to[,entry:from:to...]: in a 60 Hz
-        // cutscene, make a kick that reads geometry buffer `from` read `to`
-        // instead. The character is drawn twice from two geometry buffers that
-        // hold the same model at the current and the previous pose; pointing
-        // both at the current buffer makes the two passes coincide (single
-        // character) instead of ghosting.
-        struct Redir { std::uint32_t entry, from, to; };
-        static const std::vector<Redir> redir = [] {
-            std::vector<Redir> v;
-            if (const char *spec = std::getenv("PS2_REDIRECT_KICK")) {
-                const char *p = spec;
-                while (*p) {
-                    unsigned e = 0, a = 0, b = 0; int n = 0;
-                    if (std::sscanf(p, "%x:%x:%x%n", &e, &a, &b, &n) == 3) { v.push_back({e, a, b}); p += n; }
-                    else break;
-                    while (*p == ',' || *p == ' ') ++p;
-                }
-            }
-            return v;
-        }();
-        if (!redir.empty()) {
-            static const bool all = std::getenv("PS2_GATE_ENTRY_ALL") != nullptr;
-            if (all || ps2::retime_cutscene()) {
-                const std::uint32_t e = current_entry();
-                const std::uint32_t a = address & (u.data_qwords - 1);
-                for (const Redir &r : redir)
-                    if (r.entry == e && r.from == a) { address = r.to; break; }
-            }
-        }
-    }
-    {
-        // PS2_COPY_KICK=entry:from:to:qwords[,entry:from:to:qwords...]: in a
-        // 60 Hz cutscene, just before a kick reads geometry buffer `from`,
-        // copy `qwords` qwords of the current-pose buffer `to` into `from`.
-        // The character is drawn twice per field from two geometry buffers
-        // (one per pose); forcing the stale buffer to the current pose makes
-        // both passes draw the same character (single, complete).
-        struct CopySpec { std::uint32_t entry, from, to, qwords; };
-        static const std::vector<CopySpec> copy_spec = [] {
-            std::vector<CopySpec> v;
-            if (const char *spec = std::getenv("PS2_COPY_KICK")) {
-                const char *p = spec;
-                while (*p) {
-                    unsigned e = 0, a = 0, b = 0, q = 0; int n = 0;
-                    if (std::sscanf(p, "%x:%x:%x:%x%n", &e, &a, &b, &q, &n) == 4) {
-                        v.push_back({e, a, b, q});
-                        p += n;
-                    } else break;
-                    while (*p == ',' || *p == ' ') ++p;
-                }
-            }
-            return v;
-        }();
-        if (!copy_spec.empty()) {
-            static const bool all = std::getenv("PS2_GATE_ENTRY_ALL") != nullptr;
-            if (all || ps2::retime_cutscene()) {
-                const std::uint32_t e = current_entry();
-                const std::uint32_t a = address & (u.data_qwords - 1);
-                for (const CopySpec &c : copy_spec) {
-                    if (c.entry != e || c.from != a) continue;
-                    for (std::uint32_t i = 0; i < c.qwords; ++i)
-                        std::memcpy(qword(u, c.from + i), qword(u, c.to + i), 16);
-                    break;
-                }
-            }
-        }
-    }
-    std::vector<unsigned> kickw;
-    {
-        static const char *const kd = std::getenv("PS2_KICK_DUMP");
-        static const unsigned long long kat = kd ? std::strtoull(kd, nullptr, 0) : ~0ull;
-        if (kd && ps2::frame_count() == kat && (address == 0x20u || address == 0x30u)) {
-            std::fprintf(stderr, "[kickdump] f%llu addr %04X\n", static_cast<unsigned long long>(ps2::frame_count()), address);
-            for (int i = 0; i < 72; ++i) {
-                Reg128 q;
-                std::memcpy(&q, qword(u, address + static_cast<std::uint32_t>(i)), 16);
-                std::fprintf(stderr, "[kickdump]   %04X  %08X %08X %08X %08X\n", address + i,
-                             q.w[0], q.w[1], q.w[2], q.w[3]);
-            }
-        }
-    }
-    {
-        static const char *const kd = std::getenv("PS2_KICK_VU1");
-        static bool init = false, done = false;
-        static unsigned long long kf = 0; static unsigned ke = 0; static char kpath[200] = {};
-        if (kd && !init) {
-            init = true;
-            if (std::sscanf(kd, "%llu,%x,%199s", &kf, &ke, kpath) != 3) kpath[0] = 0;
-        }
-        if (kpath[0] && !done && ps2::frame_count() == kf && current_entry() == ke) {
-            done = true;
-            if (std::FILE *f = std::fopen(kpath, "wb")) {
-                std::fwrite(u.data, 16, u.data_qwords, f);
-                std::fclose(f);
-            }
-            std::fprintf(stderr, "[kickvu1] f%llu entry %04X -> %s (%u qwords)\n",
-                         (unsigned long long)ps2::frame_count(), ke, kpath, u.data_qwords);
-        }
-    }
-    std::uint8_t buffer[16 * 1024 + 16];
-    std::uint32_t q = address & (u.data_qwords - 1), count = 0;
-    bool done = false;
-    // The batch counters and the per-vertex word list only feed diagnostics;
-    // keeping them off the hot loop removes a divide and an allocation per
-    // kick (VU1 kicks thousands of times per frame).
+// Send the part of a live XGKICK packet that PATH1 has reached up to `limit`
+// qwords from its start. Tags are parsed as the read position advances, and
+// bytes are handed to GIF only once read: VU1 stores after the kick can still
+// fill quadwords PATH1 has not reached, while the prefix already read is sent
+// by store_qword() before a later store overwrites it.
+void xgkick(Unit &u, Kick &k, std::uint32_t limit = kVu1Qwords) {
+    if (!k.active()) return;
+    if (g_reference_dry) { k.clear(); return; }
+    if (limit <= k.sent) return;
+    const std::uint32_t qwords = u.data_qwords;
+    const std::uint32_t first = k.address & (qwords - 1);
+    limit = std::min(limit, qwords);
+    bool cut = false;
     static const bool batch_log = std::getenv("PS2_VU_BATCH_LOG") != nullptr;
-    const bool track = batch_log && g_batch.active;
-    while (!done && count < u.data_qwords) {
+    while (!k.eop && k.end < limit) {
         Reg128 tag;
-        std::memcpy(&tag, qword(u, q), 16);
-        std::memcpy(buffer + count * 16, &tag, 16);
-        ++q;
-        ++count;
-        const std::uint32_t nloop = static_cast<std::uint32_t>(tag.d[0]) & 0x7FFFu;
-        const bool eop = (tag.d[0] >> 15) & 1u;
-        const std::uint32_t flg = static_cast<std::uint32_t>(tag.d[0] >> 58) & 3u;
-        std::uint32_t nreg = static_cast<std::uint32_t>(tag.d[0] >> 60) & 0xFu;
+        std::memcpy(&tag, qword(u, first + k.end), 16);
+        const std::uint64_t tag0 = tag.d[0];
+        const std::uint32_t nloop = static_cast<std::uint32_t>(tag0) & 0x7FFFu;
+        const std::uint32_t flg = static_cast<std::uint32_t>(tag0 >> 58) & 3u;
+        std::uint32_t nreg = static_cast<std::uint32_t>(tag0 >> 60) & 0xFu;
         if (!nreg) nreg = 16;
-        std::uint32_t body = flg == 0 ? nloop * nreg : flg == 1 ? (nloop * nreg + 1) / 2 : nloop;
+        const std::uint32_t body = flg == 0 ? nloop * nreg : flg == 1 ? (nloop * nreg + 1) / 2 : nloop;
+        if (body >= qwords - k.end) {
+            // The tag claims more data than all of VU1 memory: it is not a
+            // real tag (runaway packet); drop it and end the packet here.
+            cut = true;
+            break;
+        }
+        const bool track = batch_log && g_batch.active;
         const std::uint64_t regs = tag.d[1];
         if (track) {
             for (std::uint32_t r = 0; r < nreg; ++r) {
@@ -624,150 +544,79 @@ void xgkick(Unit &u, std::uint32_t address) {
             }
             ++g_batch.kicks;
         }
-        const std::uint32_t left = std::min(body, u.data_qwords - count);
-        if (!track && !g_kick_wanted) {
-            // Straight packet copy: copy each contiguous run of qwords with one
-            // memcpy instead of one memcpy per qword with a wrap test.
-            std::uint32_t moved = 0;
-            while (moved < left) {
-                const std::uint32_t at = (q + moved) & (u.data_qwords - 1);
-                const std::uint32_t run = std::min(left - moved, u.data_qwords - at);
-                std::memcpy(buffer + static_cast<std::size_t>(count + moved) * 16,
-                            u.data + static_cast<std::size_t>(at) * 16,
-                            static_cast<std::size_t>(run) * 16);
-                moved += run;
-            }
-            q += left;
-            count += left;
-        } else {
-            std::uint32_t rr = 0;
-            for (std::uint32_t i = 0; i < left; ++i, ++q, ++count) {
+        if (track || g_kick_wanted) {
+            for (std::uint32_t i = 0; i < body; ++i) {
                 Reg128 data;
-                std::memcpy(&data, qword(u, q), 16);
-                std::memcpy(buffer + count * 16, &data, 16);
+                std::memcpy(&data, qword(u, first + k.end + 1 + i), 16);
                 if (flg == 0) {
-                    const std::uint32_t rg = static_cast<std::uint32_t>(regs >> (rr * 4)) & 0xFu;
+                    const std::uint32_t rg = static_cast<std::uint32_t>(regs >> ((i % nreg) * 4)) & 0xFu;
                     if (rg == 0x04u || rg == 0x05u) {
                         if (track && ((data.d[1] >> 47) & 1u)) ++g_batch.out_adc;
-                        if (g_kick_wanted) kickw.push_back(data.w[3] & 0xFFFFu);
+                        if (g_kick_wanted) g_kick_w_words.push_back(data.w[3] & 0xFFFFu);
                     }
                 }
-                if (++rr >= nreg) rr = 0;
             }
         }
-        done = eop;
+        k.end += 1u + body;
+        k.eop = (tag0 >> 15) & 1u;
     }
-    static const char *const kenv = std::getenv("PS2_VU_BATCH_LOG");
-    static const std::uint64_t kat = kenv ? std::strtoull(kenv, nullptr, 0) : ~0ull;
-    if (g_batch.active && kenv && g_batch.frame == kat) {
-        static std::uint64_t shown = 0;
-        if (shown < 6000) {
-            ++shown;
-            std::fprintf(stderr, "[vukick] f%llu entry %04X addr %04X xyz %llu adc %llu\n",
-                         static_cast<unsigned long long>(g_batch.frame), g_batch.entry, address & 0x3FFFu,
-                         static_cast<unsigned long long>(g_batch.out_xyz),
-                         static_cast<unsigned long long>(g_batch.out_adc));
+    const std::uint32_t count = std::min(k.end, limit) - k.sent;
+    if (count) {
+        const std::uint32_t start = (first + k.sent) & (qwords - 1);
+        g_last_kick = k.address & 0x3FFFu;
+        g_last_kick_entry = k.pc;
+        g_last_kick_key = current_key();
+        if (start + count <= qwords) {
+            gif::transfer(1, u.data + static_cast<std::size_t>(start) * 16u, count);
+        } else {
+            std::uint8_t buffer[16 * 1024 + 16];
+            std::uint32_t moved = 0, at = start;
+            while (moved < count) {
+                const std::uint32_t run = std::min(count - moved, qwords - at);
+                std::memcpy(buffer + static_cast<std::size_t>(moved) * 16u,
+                            u.data + static_cast<std::size_t>(at) * 16u,
+                            static_cast<std::size_t>(run) * 16u);
+                moved += run;
+                at = 0;
+            }
+            gif::transfer(1, buffer, count);
         }
+        k.sent += count;
     }
-    g_last_kick = address & 0x3FFFu;
-    g_last_kick_entry = current_entry();
-    g_last_kick_key = current_key();
-    {
+    if (!cut && (k.sent < k.end || (!k.eop && k.sent < qwords))) return;
+    if (g_kick_wanted) {
         static const char *const kw = std::getenv("PS2_KICK_W");
         static const unsigned long long kat = kw ? std::strtoull(kw, nullptr, 0) : ~0ull;
         if (kw && ps2::frame_count() == kat) {
             bool unusual = false;
-            for (unsigned v : kickw) {
+            for (unsigned v : g_kick_w_words) {
                 const unsigned d = (v - 0x7FFFu) & 0xFFFFu;
                 if (!(d <= 2 || (d >= 0x20 && d <= 0x22) || v == 0xFFFFu)) unusual = true;
             }
-            if (unusual || address == 0x20u || address == 0x30u) {
+            if (unusual || (k.address & 0x3FFFu) == 0x20u || (k.address & 0x3FFFu) == 0x30u) {
                 static std::uint64_t shown = 0;
                 if (shown++ < 200) {
                     std::fprintf(stderr, "[kickw] f%llu addr %04X entry %04X key %016llX n %zu unusual %d seq:",
-                                 static_cast<unsigned long long>(ps2::frame_count()), address & 0x3FFFu, g_last_kick_entry,
-                                 static_cast<unsigned long long>(g_last_kick_key), kickw.size(), unusual ? 1 : 0);
-                    for (unsigned v : kickw) std::fprintf(stderr, " %04X", v);
+                                 static_cast<unsigned long long>(ps2::frame_count()), k.address & 0x3FFFu, k.pc,
+                                 static_cast<unsigned long long>(current_key()), g_kick_w_words.size(), unusual ? 1 : 0);
+                    for (unsigned v : g_kick_w_words) std::fprintf(stderr, " %04X", v);
                     std::fputc('\n', stderr);
                 }
             }
         }
+        g_kick_w_words.clear();
     }
-    {
-        static const bool gtrace = std::getenv("PS2_GATE_TRACE") != nullptr;
-        if (gtrace && current_entry() == 0x02F8u)
-            std::fprintf(stderr, "[gate] f%llu entry 02F8 kick addr %04X count %u\n",
-                         static_cast<unsigned long long>(ps2::frame_count()), address, count);
-        // PS2_GATE_ENTRY=a,b,...: in a 60 Hz ADV/cutscene, drop the GIF kicked
-        // by these VU1 program entries. The character's duplicate (stale) pass
-        // is produced by a dedicated entry (0x02F8 in the bug_personagem
-        // scene); dropping it at the source removes the ghost for both the
-        // GSdx and the software/WebGPU backends. Cutscene-only by default so
-        // gameplay is untouched; PS2_GATE_ENTRY_ALL=1 lifts that restriction.
-        static const std::vector<std::uint32_t> gate_entries = [] {
-            std::vector<std::uint32_t> v;
-            if (const char *spec = std::getenv("PS2_GATE_ENTRY")) {
-                const char *p = spec;
-                while (*p) {
-                    unsigned a = 0; int used = 0;
-                    if (std::sscanf(p, "%x%n", &a, &used) == 1) { v.push_back(a); p += used; }
-                    while (*p == ',' || *p == ' ') ++p;
-                    if (!used) break;
-                }
-            }
-            return v;
-        }();
-        if (!gate_entries.empty()) {
-            static const bool all = std::getenv("PS2_GATE_ENTRY_ALL") != nullptr;
-            if (all || ps2::retime_cutscene()) {
-                const std::uint32_t e = current_entry();
-                for (std::uint32_t g : gate_entries)
-                    if (g == e) return;
-            }
-        }
-        // PS2_GATE_KICK=entry:addr[,entry:addr...] : drop only the kicks of a
-        // given VU1 program that read a specific data buffer. The character is
-        // drawn twice per field from two geometry buffers (0x1A5 / 0x337); one
-        // of them carries the previous (frozen) pose. Cutscene-only.
-        static const std::vector<std::pair<std::uint32_t, std::uint32_t>> gate_kick = [] {
-            std::vector<std::pair<std::uint32_t, std::uint32_t>> v;
-            if (const char *spec = std::getenv("PS2_GATE_KICK")) {
-                const char *p = spec;
-                while (*p) {
-                    unsigned e = 0, a = 0; int n1 = 0, n2 = 0;
-                    if (std::sscanf(p, "%x:%x%n", &e, &a, &n2) == 2) { v.emplace_back(e, a); p += n2; }
-                    else break;
-                    (void)n1;
-                    while (*p == ',' || *p == ' ') ++p;
-                }
-            }
-            return v;
-        }();
-        if (!gate_kick.empty()) {
-            static const bool all = std::getenv("PS2_GATE_ENTRY_ALL") != nullptr;
-            if (all || ps2::retime_cutscene()) {
-                const std::uint32_t e = current_entry();
-                const std::uint32_t a = address & (u.data_qwords - 1);
-                for (const auto &g : gate_kick)
-                    if (g.first == e && g.second == a) return;
-            }
-        }
+    k.clear();
+}
+
+#ifndef PS2_VU_NATIVE_ONLY
+// VU1 stores must let a live XGKICK read a quadword before it is overwritten.
+std::uint8_t *store_qword_unit(Unit &u, std::uint32_t index) {
+    if (u.regs == &g_vu1 && g_vu1_kick.active()) {
+        const std::uint32_t now = u.pipe ? u.pipe->t : kStartCycle;
+        if (const std::uint32_t limit = g_vu1_kick.before_store(index, now)) xgkick(u, g_vu1_kick, limit);
     }
-    const std::uint32_t kseq = note_kick_snapshot(u.data, g_top, address & (u.data_qwords - 1), current_entry());
-    {
-        static const bool ksrc = std::getenv("PS2_KICK_SRC") != nullptr;
-        if (ksrc && current_entry() == 0x0028u) {
-            int n = 0;
-            const vif::VifRec *rec = vif::vif_recent(n);
-            std::fprintf(stderr, "[ksrc] seq %u addr %04X tops %04X:", kseq,
-                         address & (u.data_qwords - 1), g_top);
-            const int start = n > 20 ? n - 20 : 0;
-            for (int i = start; i < n; ++i)
-                std::fprintf(stderr, " %03X/%u/%08X", rec[i].dest, rec[i].words, rec[i].src);
-            std::fputc('\n', stderr);
-        }
-    }
-    gif::transfer(1, buffer, count);
+    return qword(u, index);
 }
 
 // A VU branch that reads an integer register the instruction right before it
@@ -841,7 +690,7 @@ void lower(Unit &u, std::uint32_t w, std::uint32_t pc, std::uint32_t &npc, bool 
             break;
         }
         case 0x35: {
-            std::uint8_t *q = qword(u, r.vi[it]);
+            std::uint8_t *q = store_qword_unit(u, r.vi[it]);
             for (int i = 0; i < 4; ++i) if (dest & (8u >> i)) { std::memcpy(q + i * 4, &r.vf[fs].w[i], 4); if (i == 3) trace_w(pc, r.vi[it], r.vf[fs].w[3], r); }
             store_vi(r, it, r.vi[it] + 1u);
             break;
@@ -854,7 +703,7 @@ void lower(Unit &u, std::uint32_t w, std::uint32_t pc, std::uint32_t &npc, bool 
         }
         case 0x37: {
             store_vi(r, it, r.vi[it] - 1u);
-            std::uint8_t *q = qword(u, r.vi[it]);
+            std::uint8_t *q = store_qword_unit(u, r.vi[it]);
             for (int i = 0; i < 4; ++i) if (dest & (8u >> i)) { std::memcpy(q + i * 4, &r.vf[fs].w[i], 4); if (i == 3) trace_w(pc, r.vi[it], r.vf[fs].w[3], r); }
             break;
         }
@@ -891,7 +740,7 @@ void lower(Unit &u, std::uint32_t w, std::uint32_t pc, std::uint32_t &npc, bool 
             break;
         }
         case 0x3F: {
-            std::uint8_t *q = qword(u, r.vi[is]);
+            std::uint8_t *q = store_qword_unit(u, r.vi[is]);
             const std::uint32_t v = r.vi[it];
             for (int i = 0; i < 4; ++i) if (dest & (8u >> i)) { std::memcpy(q + i * 4, &v, 4); if (i == 3) trace_w(pc, r.vi[is], v, r); }
             break;
@@ -906,7 +755,9 @@ void lower(Unit &u, std::uint32_t w, std::uint32_t pc, std::uint32_t &npc, bool 
         case 0x64: if (ft) for (int i = 0; i < 4; ++i) if (dest & (8u >> i)) r.vf[ft].w[i] = r.p; break;
         case 0x68: store_vi(r, it, g_top); break;
         case 0x69: store_vi(r, it, g_itop); break;
-        case 0x6C: xgkick(u, r.vi[is]); break;
+        case 0x6C:
+            if (u.regs == &g_vu1) kick(1, r.vi[is], u.pipe ? u.pipe->t : kStartCycle);
+            break;
         case 0x70: case 0x71: case 0x72: case 0x73: {
             const float x = u2f(r.vf[fs].w[0]), y = u2f(r.vf[fs].w[1]), z = u2f(r.vf[fs].w[2]);
             const float sum = x * x + y * y + z * z;
@@ -941,7 +792,7 @@ void lower(Unit &u, std::uint32_t w, std::uint32_t pc, std::uint32_t &npc, bool 
         break;
     }
     case 0x01: {
-        std::uint8_t *q = qword(u, r.vi[it] + static_cast<std::uint32_t>(imm11));
+        std::uint8_t *q = store_qword_unit(u, r.vi[it] + static_cast<std::uint32_t>(imm11));
         for (int i = 0; i < 4; ++i) if (dest & (8u >> i)) { std::memcpy(q + i * 4, &r.vf[fs].w[i], 4); if (i == 3) trace_w(pc, r.vi[it] + static_cast<std::uint32_t>(imm11), r.vf[fs].w[3], r); }
         break;
     }
@@ -957,7 +808,7 @@ void lower(Unit &u, std::uint32_t w, std::uint32_t pc, std::uint32_t &npc, bool 
         break;
     }
     case 0x05: {
-        std::uint8_t *q = qword(u, r.vi[is] + static_cast<std::uint32_t>(imm11));
+        std::uint8_t *q = store_qword_unit(u, r.vi[is] + static_cast<std::uint32_t>(imm11));
         const std::uint32_t v = r.vi[it];
         for (int i = 0; i < 4; ++i) if (dest & (8u >> i)) { std::memcpy(q + i * 4, &v, 4); if (i == 3) trace_w(pc, r.vi[is] + static_cast<std::uint32_t>(imm11), v, r); }
         break;
@@ -998,6 +849,7 @@ void lower(Unit &u, std::uint32_t w, std::uint32_t pc, std::uint32_t &npc, bool 
     }
 }
 
+#endif
 }
 
 void reset() {
@@ -1008,6 +860,7 @@ void reset() {
     std::memset(&g_vu1, 0, sizeof g_vu1);
     g_vu1.vf[0].w[3] = fp::kOne;
     g_top = g_itop = 0;
+    g_vu1_kick.clear();
 }
 
 Vu0Regs &regs(int unit) { return unit ? g_vu1 : g_cpu.vu0; }
@@ -1019,7 +872,9 @@ void set_tops(std::uint32_t top, std::uint32_t itop) {
     g_itop = itop;
 }
 
+#ifndef PS2_VU_NATIVE_ONLY
 void run_fast(int n, std::uint32_t address);
+#endif
 
 std::unordered_map<std::uint64_t, ProgramFn> g_programs;
 std::uint64_t g_aot_hits = 0, g_aot_misses = 0;
@@ -1086,9 +941,20 @@ ProgramFn jit_program(std::uint64_t key, std::uint32_t address) {
 EntryCache g_entries[2048];
 
 void code_changed(int unit) {
+#ifndef PS2_VU_NATIVE_ONLY
     g_scan[unit & 1] = true;
+#endif
     ++g_generation[unit & 1];
 }
+
+void register_aot_key(std::uint64_t key, void (*fn)(Vu0Regs &, std::uint8_t *)) {
+    if (std::getenv("PS2_NO_VU_AOT")) return;
+    if (fn) g_programs[key] = fn;
+}
+
+std::atomic<std::uint32_t> g_cur_entry0{0};
+void set_current_entry0(std::uint32_t pc) { g_cur_entry0.store(pc, std::memory_order_relaxed); }
+std::uint32_t current_entry0() { return g_cur_entry0.load(std::memory_order_relaxed); }
 
 void register_programs(const Program *programs, std::uint32_t count) {
     // Diagnostic: PS2_NO_VU_AOT=1 runs the interpreter even when the build
@@ -1099,10 +965,207 @@ void register_programs(const Program *programs, std::uint32_t count) {
         if (programs[i].function) g_programs[programs[i].key] = programs[i].function;
 }
 
-void kick(int unit, std::uint32_t address) {
+void kick(Kick &packet, std::uint32_t limit) {
+    if (!packet.active()) return;
+    if (limit == 0) { packet.clear(); return; }
+    Unit u = unit_of(1);
+    xgkick(u, packet, limit);
+}
+
+void kick(int unit, std::uint32_t address, std::uint32_t now) {
     if (g_kick_log && unit == 1) g_kick_log->push_back(address);
-    Unit u = unit_of(unit);
-    xgkick(u, address);
+    if (unit != 1 || g_reference_dry) return;
+    Unit u = unit_of(1);
+    if (g_vu1_kick.active()) xgkick(u, g_vu1_kick);  // a second XGKICK waits for PATH1 to finish the first
+    {
+        // PS2_REDIRECT_KICK=entry:from:to[,entry:from:to...]: in a 60 Hz
+        // cutscene, make a kick that reads geometry buffer `from` read `to`
+        // instead. The character is drawn twice from two geometry buffers that
+        // hold the same model at the current and the previous pose; pointing
+        // both at the current buffer makes the two passes coincide (single
+        // character) instead of ghosting.
+        struct Redir { std::uint32_t entry, from, to; };
+        static const std::vector<Redir> redir = [] {
+            std::vector<Redir> v;
+            if (const char *spec = std::getenv("PS2_REDIRECT_KICK")) {
+                const char *p = spec;
+                while (*p) {
+                    unsigned e = 0, a = 0, b = 0; int n = 0;
+                    if (std::sscanf(p, "%x:%x:%x%n", &e, &a, &b, &n) == 3) { v.push_back({e, a, b}); p += n; }
+                    else break;
+                    while (*p == ',' || *p == ' ') ++p;
+                }
+            }
+            return v;
+        }();
+        if (!redir.empty()) {
+            static const bool all = std::getenv("PS2_GATE_ENTRY_ALL") != nullptr;
+            if (all || ps2::retime_cutscene()) {
+                const std::uint32_t e = current_entry();
+                const std::uint32_t a = address & (u.data_qwords - 1);
+                for (const Redir &r : redir)
+                    if (r.entry == e && r.from == a) { address = r.to; break; }
+            }
+        }
+    }
+    {
+        // PS2_COPY_KICK=entry:from:to:qwords[,entry:from:to:qwords...]: in a
+        // 60 Hz cutscene, just before a kick reads geometry buffer `from`,
+        // copy `qwords` qwords of the current-pose buffer `to` into `from`.
+        // The character is drawn twice per field from two geometry buffers
+        // (one per pose); forcing the stale buffer to the current pose makes
+        // both passes draw the same character (single, complete).
+        struct CopySpec { std::uint32_t entry, from, to, qwords; };
+        static const std::vector<CopySpec> copy_spec = [] {
+            std::vector<CopySpec> v;
+            if (const char *spec = std::getenv("PS2_COPY_KICK")) {
+                const char *p = spec;
+                while (*p) {
+                    unsigned e = 0, a = 0, b = 0, q = 0; int n = 0;
+                    if (std::sscanf(p, "%x:%x:%x:%x%n", &e, &a, &b, &q, &n) == 4) {
+                        v.push_back({e, a, b, q});
+                        p += n;
+                    } else break;
+                    while (*p == ',' || *p == ' ') ++p;
+                }
+            }
+            return v;
+        }();
+        if (!copy_spec.empty()) {
+            static const bool all = std::getenv("PS2_GATE_ENTRY_ALL") != nullptr;
+            if (all || ps2::retime_cutscene()) {
+                const std::uint32_t e = current_entry();
+                const std::uint32_t a = address & (u.data_qwords - 1);
+                for (const CopySpec &c : copy_spec) {
+                    if (c.entry != e || c.from != a) continue;
+                    for (std::uint32_t i = 0; i < c.qwords; ++i)
+                        std::memcpy(qword(u, c.from + i), qword(u, c.to + i), 16);
+                    break;
+                }
+            }
+        }
+    }
+    {
+        static const char *const kd = std::getenv("PS2_KICK_DUMP");
+        static const unsigned long long kat = kd ? std::strtoull(kd, nullptr, 0) : ~0ull;
+        if (kd && ps2::frame_count() == kat && (address == 0x20u || address == 0x30u)) {
+            std::fprintf(stderr, "[kickdump] f%llu addr %04X\n", static_cast<unsigned long long>(ps2::frame_count()), address);
+            for (int i = 0; i < 72; ++i) {
+                Reg128 q;
+                std::memcpy(&q, qword(u, address + static_cast<std::uint32_t>(i)), 16);
+                std::fprintf(stderr, "[kickdump]   %04X  %08X %08X %08X %08X\n", address + i,
+                             q.w[0], q.w[1], q.w[2], q.w[3]);
+            }
+        }
+    }
+    {
+        static const char *const kd = std::getenv("PS2_KICK_VU1");
+        static bool init = false, done = false;
+        static unsigned long long kf = 0; static unsigned ke = 0; static char kpath[200] = {};
+        if (kd && !init) {
+            init = true;
+            if (std::sscanf(kd, "%llu,%x,%199s", &kf, &ke, kpath) != 3) kpath[0] = 0;
+        }
+        if (kpath[0] && !done && ps2::frame_count() == kf && current_entry() == ke) {
+            done = true;
+            if (std::FILE *f = std::fopen(kpath, "wb")) {
+                std::fwrite(u.data, 16, u.data_qwords, f);
+                std::fclose(f);
+            }
+            std::fprintf(stderr, "[kickvu1] f%llu entry %04X -> %s (%u qwords)\n",
+                         (unsigned long long)ps2::frame_count(), ke, kpath, u.data_qwords);
+        }
+    }
+    {
+        static const bool gtrace = std::getenv("PS2_GATE_TRACE") != nullptr;
+        if (gtrace && current_entry() == 0x02F8u)
+            std::fprintf(stderr, "[gate] f%llu entry 02F8 kick addr %04X\n",
+                         static_cast<unsigned long long>(ps2::frame_count()), address);
+        // PS2_GATE_ENTRY=a,b,...: in a 60 Hz ADV/cutscene, drop the GIF kicked
+        // by these VU1 program entries. The character's duplicate (stale) pass
+        // is produced by a dedicated entry (0x02F8 in the bug_personagem
+        // scene); dropping it at the source removes the ghost for both the
+        // GSdx and the software/WebGPU backends. Cutscene-only by default so
+        // gameplay is untouched; PS2_GATE_ENTRY_ALL=1 lifts that restriction.
+        static const std::vector<std::uint32_t> gate_entries = [] {
+            std::vector<std::uint32_t> v;
+            if (const char *spec = std::getenv("PS2_GATE_ENTRY")) {
+                const char *p = spec;
+                while (*p) {
+                    unsigned a = 0; int used = 0;
+                    if (std::sscanf(p, "%x%n", &a, &used) == 1) { v.push_back(a); p += used; }
+                    while (*p == ',' || *p == ' ') ++p;
+                    if (!used) break;
+                }
+            }
+            return v;
+        }();
+        if (!gate_entries.empty()) {
+            static const bool all = std::getenv("PS2_GATE_ENTRY_ALL") != nullptr;
+            if (all || ps2::retime_cutscene()) {
+                const std::uint32_t e = current_entry();
+                for (std::uint32_t g : gate_entries)
+                    if (g == e) return;
+            }
+        }
+        // PS2_GATE_KICK=entry:addr[,entry:addr...] : drop only the kicks of a
+        // given VU1 program that read a specific data buffer. The character is
+        // drawn twice per field from two geometry buffers (0x1A5 / 0x337); one
+        // of them carries the previous (frozen) pose. Cutscene-only.
+        static const std::vector<std::pair<std::uint32_t, std::uint32_t>> gate_kick = [] {
+            std::vector<std::pair<std::uint32_t, std::uint32_t>> v;
+            if (const char *spec = std::getenv("PS2_GATE_KICK")) {
+                const char *p = spec;
+                while (*p) {
+                    unsigned e = 0, a = 0; int n1 = 0, n2 = 0;
+                    if (std::sscanf(p, "%x:%x%n", &e, &a, &n2) == 2) { v.emplace_back(e, a); p += n2; }
+                    else break;
+                    (void)n1;
+                    while (*p == ',' || *p == ' ') ++p;
+                }
+            }
+            return v;
+        }();
+        if (!gate_kick.empty()) {
+            static const bool all = std::getenv("PS2_GATE_ENTRY_ALL") != nullptr;
+            if (all || ps2::retime_cutscene()) {
+                const std::uint32_t e = current_entry();
+                const std::uint32_t a = address & (u.data_qwords - 1);
+                for (const auto &g : gate_kick)
+                    if (g.first == e && g.second == a) return;
+            }
+        }
+    }
+    static const bool snap_needed = [] {
+        return std::getenv("PS2_DRAW_VU1") != nullptr || std::getenv("PS2_KICK_SRC") != nullptr;
+    }();
+    const std::uint32_t kseq = snap_needed
+                                   ? note_kick_snapshot(u.data, g_top, address & (u.data_qwords - 1), current_entry())
+                                   : 0;
+    {
+        static const bool ksrc = std::getenv("PS2_KICK_SRC") != nullptr;
+        if (ksrc && current_entry() == 0x0028u) {
+            int n = 0;
+            const vif::VifRec *rec = vif::vif_recent(n);
+            std::fprintf(stderr, "[ksrc] seq %u addr %04X tops %04X:", kseq,
+                         address & (u.data_qwords - 1), g_top);
+            const int start = n > 20 ? n - 20 : 0;
+            for (int i = start; i < n; ++i)
+                std::fprintf(stderr, " %03X/%u/%08X", rec[i].dest, rec[i].words, rec[i].src);
+            std::fputc('\n', stderr);
+        }
+    }
+    g_kick_w_words.clear();
+    g_vu1_kick = Kick{};
+    g_vu1_kick.address = address;
+    g_vu1_kick.cycle = now ? now : kStartCycle;
+    g_vu1_kick.pc = current_entry();
+}
+
+void kick(int unit, std::uint32_t address) {
+    if (unit != 1) return;
+    kick(1, address, kStartCycle);
+    if (g_vu1_kick.active()) kick(g_vu1_kick);
 }
 
 std::uint32_t top() { return g_top; }
@@ -1116,6 +1179,7 @@ std::uint64_t interpreted_calls() { return g_interpreted_calls.load(std::memory_
 std::uint64_t aot_hits() { return g_aot_hits; }
 std::uint64_t aot_misses() { return g_aot_misses; }
 
+#ifndef PS2_VU_NATIVE_ONLY
 void check_jit(ProgramFn compiled, ProgramFn jit) {
     static std::uint64_t calls = 0, escapes = 0, mismatches = 0;
     static std::uint8_t before_mem[16384], jit_mem[16384];
@@ -1158,13 +1222,16 @@ void check_jit(ProgramFn compiled, ProgramFn jit) {
     if (escape >= 0) interpret(1, static_cast<std::uint32_t>(escape));
 }
 
+#endif
 void run_entry(int unit, std::uint32_t pc);
+void run(int n, std::uint32_t address);
 
 bool g_chaining = false;
 std::int64_t g_chained = -1;
 std::uint64_t g_last_key = 0;
 
 void interpret(int unit, std::uint32_t pc) {
+#ifndef PS2_VU_NATIVE_ONLY
     if (unit == 1 && g_capture) {
         *g_capture = pc;
         return;
@@ -1173,6 +1240,12 @@ void interpret(int unit, std::uint32_t pc) {
         run_entry(unit, pc);
         return;
     }
+#else
+    if (unit != 1) {
+        run(0, pc);
+        return;
+    }
+#endif
     if (g_chaining) {
         g_chained = pc;
         return;
@@ -1180,6 +1253,9 @@ void interpret(int unit, std::uint32_t pc) {
     g_chaining = true;
     for (;;) {
         run_entry(1, pc);
+        // The generated/interpreter frame uses a fresh FlagPipe per entry, so
+        // finish any live XGKICK packet before a handoff starts the next one.
+        if (g_vu1_kick.active()) kick(g_vu1_kick);
         if (g_chained < 0) break;
         pc = static_cast<std::uint32_t>(g_chained);
         g_chained = -1;
@@ -1192,6 +1268,22 @@ std::atomic<void *> g_cur_fn{nullptr};
 std::uint32_t current_entry() { return g_cur_entry.load(std::memory_order_relaxed); }
 void *current_fn() { return g_cur_fn.load(std::memory_order_relaxed); }
 
+#ifdef PS2_VU_NATIVE_ONLY
+void run_entry(int unit, std::uint32_t pc) {
+    if (unit != 1) {
+        std::fprintf(stderr, "[vu] run_entry: unit %d has no native program\n", unit);
+        std::abort();
+    }
+    g_cur_entry.store(pc, std::memory_order_relaxed);
+    const ProgramFn fn = lookup(pc);
+    if (!fn) {
+        std::fprintf(stderr, "[vu1] native compile failed for entry %04X\n", pc);
+        std::abort();
+    }
+    g_cur_fn.store(reinterpret_cast<void *>(fn), std::memory_order_relaxed);
+    fn(g_vu1, g_vu1_mem);
+}
+#else
 void run_entry(int unit, std::uint32_t pc) {
     if (unit == 1) {
         // The batch bookkeeping (and the per-entry std::map copy below) only
@@ -1261,8 +1353,10 @@ void run_entry(int unit, std::uint32_t pc) {
                 g_capture = nullptr;
                 const Vu0Regs after = g_vu1;
                 std::memcpy(run_mem, g_vu1_mem, sizeof run_mem);
+                const Kick compiled_kick = g_vu1_kick;
+                g_vu1_kick.clear();
                 g_vu1 = before;
-                std::memcpy(g_vu1_mem, before_mem, sizeof g_vu1_mem);
+                std::memcpy(g_vu1_mem, before_mem, kVu1MemBytes);
                 // The reference is the interpreter loop itself: interpret()
                 // would only queue the entry while a chain is running.
                 checking = true;
@@ -1270,7 +1364,41 @@ void run_entry(int unit, std::uint32_t pc) {
                 run_fast(1, pc);
                 g_reference_dry = false;
                 checking = false;
+                g_vu1_kick = compiled_kick;
                 if (escape < 0 && (std::memcmp(&after, &g_vu1, sizeof after) != 0 || std::memcmp(run_mem, g_vu1_mem, sizeof run_mem) != 0)) {
+                    static bool dumped = false;
+                    const char *dump_env = std::getenv("PS2_VU_DUMP");
+                    bool reg_diff = false;
+                    for (int i = 0; i < 32 && !reg_diff; ++i)
+                        for (int l = 0; l < 4; ++l) {
+                            const std::uint32_t a = after.vf[i].w[l], b = g_vu1.vf[i].w[l];
+                            const std::int64_t d = static_cast<std::int64_t>(a) - static_cast<std::int64_t>(b);
+                            if (d > 0x100 || d < -0x100) { reg_diff = true; break; }
+                        }
+                    if (std::memcmp(after.vi, g_vu1.vi, sizeof after.vi) != 0 || after.mac != g_vu1.mac || after.status != g_vu1.status || after.clip != g_vu1.clip) reg_diff = true;
+                    for (int l = 0; l < 4 && !reg_diff; ++l) {
+                        const std::uint32_t a = after.acc.w[l], b = g_vu1.acc.w[l];
+                        const std::int64_t d = static_cast<std::int64_t>(a) - static_cast<std::int64_t>(b);
+                        if (d > 0x100 || d < -0x100) reg_diff = true;
+                    }
+                    if (dump_env && !dumped && reg_diff) {
+                        dumped = true;
+                        std::string path = std::string(dump_env);
+                        if (std::FILE *df = std::fopen(path.c_str(), "wb")) {
+                            std::fwrite(&key, 1, sizeof key, df);
+                            std::uint32_t ent = pc & 16383u;
+                            std::fwrite(&ent, 1, sizeof ent, df);
+                            std::fwrite(&g_top, 1, sizeof g_top, df);
+                            std::fwrite(&g_itop, 1, sizeof g_itop, df);
+                            std::fwrite(&before, 1, sizeof before, df);
+                            std::fwrite(before_mem, 1, 16384, df);
+                            std::fwrite(&after, 1, sizeof after, df);
+                            std::fwrite(run_mem, 1, 16384, df);
+                            std::fwrite(&g_vu1, 1, sizeof g_vu1, df);
+                            std::fwrite(g_vu1_mem, 1, 16384, df);
+                            std::fclose(df);
+                        }
+                    }
                     if (++mismatches <= 200) {
                         int vf = -1, lane = -1;
                         std::uint32_t vfa = 0, vfb = 0;
@@ -1305,7 +1433,7 @@ void run_entry(int unit, std::uint32_t pc) {
                 if (checked == 1 || checked % 100 == 0)
                     std::fprintf(stderr, "[vu-check-summary] sampled %llu calls, %llu mismatches\n", static_cast<unsigned long long>(checked), static_cast<unsigned long long>(mismatches));
                 g_vu1 = after;
-                std::memcpy(g_vu1_mem, run_mem, sizeof g_vu1_mem);
+                std::memcpy(g_vu1_mem, run_mem, kVu1MemBytes);
                 if (escape >= 0) interpret(1, static_cast<std::uint32_t>(escape));
                 return;
             }
@@ -1325,6 +1453,8 @@ void run_entry(int unit, std::uint32_t pc) {
     }
     run_fast(unit, pc);
 }
+
+#endif
 
 ProgramFn lookup(std::uint32_t address) {
     EntryCache &e = g_entries[(address & 16383u) >> 3];
@@ -1346,6 +1476,23 @@ ProgramFn lookup(std::uint32_t address) {
     e.function = it == g_programs.end() ? nullptr : it->second;
     if (e.function) ++g_aot_hits; else ++g_aot_misses;
     e.jit = nullptr;
+#if defined(PS2_VU_NATIVE_ONLY)
+    if (!e.function) {
+        std::fprintf(stderr, "[vu1] lazy compiled entry %04X key %016llX\n",
+                     address & 16383u, static_cast<unsigned long long>(key));
+        e.function = jit_program(key, address);
+    }
+    if (!e.function) {
+        std::fprintf(stderr, "[vu1] native compile failed for entry %04X\n", address & 16383u);
+        std::abort();
+    }
+    Candidate c = make_candidate(pcs);
+    c.key = key;
+    c.function = e.function;
+    if (e.candidates.size() < 8) e.candidates.push_back(std::move(c));
+    else e.candidates[e.next++ % 8] = std::move(c);
+    return e.function;
+#else
     const int jit_mode = jit::mode();
     if (jit_mode == 2 || (jit_mode >= 1 && !e.function)) e.function = jit_program(key, address);
     else if (jit_mode == 3) e.jit = jit_program(key, address);
@@ -1371,8 +1518,10 @@ ProgramFn lookup(std::uint32_t address) {
         }
     }
     return e.function;
+#endif
 }
 
+#ifndef PS2_VU_NATIVE_ONLY
 void run_fast(int n, std::uint32_t address) {
     Unit u = unit_of(n);
     Vu0Regs &r = *u.regs;
@@ -1445,12 +1594,107 @@ void run_fast(int n, std::uint32_t address) {
     }
     std::fprintf(stderr, "[vu%d] program at 0x%04X did not end\n", n, address);
 }
+#endif
 
+struct Vu0Entry {
+    std::uint32_t generation = 0;
+    ProgramFn function = nullptr;
+};
+Vu0Entry g_vu0_entries[512];
+std::unordered_map<std::uint64_t, ProgramFn> g_vu0_programs;
+
+void register_aot_vu0_key(std::uint64_t key, void (*fn)(Vu0Regs &, std::uint8_t *)) {
+    if (fn) g_vu0_programs[key] = fn;
+}
+
+void register_vu0_programs(const Program *programs, std::uint32_t count) {
+    if (std::getenv("PS2_NO_VU_AOT")) return;
+    for (std::uint32_t i = 0; i < count; ++i)
+        if (programs[i].function) g_vu0_programs[programs[i].key] = programs[i].function;
+}
+
+ProgramFn lookup_vu0(std::uint32_t address) {
+#ifndef PS2_VU_NATIVE_ONLY
+    static const bool disabled = [] {
+        const char *env = std::getenv("PS2_VU_JIT");
+        return env && std::strcmp(env, "0") == 0;
+    }();
+    if (disabled) return nullptr;
+#endif
+    const std::uint32_t pc = address & 4095u;
+    Vu0Entry &e = g_vu0_entries[(pc >> 3) & 511u];
+    if (e.generation == g_generation[0]) return e.function;
+    e.generation = g_generation[0];
+    e.function = nullptr;
+    const std::vector<std::uint32_t> pcs = reachable(g_vu0_code, 4095u, pc);
+    if (pcs.empty()) return nullptr;
+    const std::uint64_t key = program_key(g_vu0_code, pcs, pc);
+    const auto it = g_vu0_programs.find(key);
+    ProgramFn fn = it == g_vu0_programs.end() ? nullptr : it->second;
+    if (!fn) {
+        std::fprintf(stderr, "[vu0] lazy compiled entry %04X key %016llX\n",
+                     pc, static_cast<unsigned long long>(key));
+        fn = jit::compile_vu0(g_vu0_code, pc);
+        if (fn) {
+            if (g_vu0_programs.size() > 512) g_vu0_programs.clear();
+            g_vu0_programs.emplace(key, fn);
+        }
+    }
+#if defined(PS2_VU_NATIVE_ONLY)
+    if (!fn) {
+        std::fprintf(stderr, "[vu0] native compile failed for entry %04X\n", pc);
+        std::abort();
+    }
+#endif
+    e.function = fn;
+    return fn;
+}
+
+void enable_vu0_fpcr() {
+    // The direct VU arithmetic helpers rely on FPCR.FZ (as in the VU1 worker
+    // thread); VU0 microcode runs on the calling thread, so enable it here.
+    static thread_local bool done = [] {
+#if defined(__aarch64__)
+        std::uint64_t fpcr;
+        asm volatile("mrs %0, fpcr" : "=r"(fpcr));
+        fpcr |= 1ull << 24;
+        asm volatile("msr fpcr, %0" :: "r"(fpcr));
+        asm volatile("isb" ::: "memory");
+#endif
+        return true;
+    }();
+    (void)done;
+}
+
+#ifdef PS2_VU_NATIVE_ONLY
+void run(int n, std::uint32_t address) {
+    if (n == 1) {
+        interpret(1, address);
+        return;
+    }
+    const ProgramFn fn = lookup_vu0(address);
+    if (!fn) {
+        std::fprintf(stderr, "[vu0] no native program for entry %04X\n", address & 4095u);
+        std::abort();
+    }
+    enable_vu0_fpcr();
+    set_current_entry0(address & 4095u);
+    fn(g_cpu.vu0, g_vu0_mem);
+}
+#else
 void run(int n, std::uint32_t address) {
     static const bool exact = std::getenv("PS2_VU_EXACT") != nullptr;
     if (n == 1 && !exact) {
         interpret(n, address);
         return;
+    }
+    if (n == 0 && !exact) {
+        if (const ProgramFn fn = lookup_vu0(address)) {
+            enable_vu0_fpcr();
+            set_current_entry0(address & 4095u);
+            fn(g_cpu.vu0, g_vu0_mem);
+            return;
+        }
     }
     Unit u = unit_of(n);
     Vu0Regs &r = *u.regs;
@@ -1502,6 +1746,8 @@ void run(int n, std::uint32_t address) {
     }
     std::fprintf(stderr, "[vu%d] program at 0x%04X did not end\n", n, address);
 }
+#endif
+
 
 }
 
@@ -1550,7 +1796,8 @@ std::uint32_t note_kick_snapshot(const std::uint8_t *mem, std::uint32_t tops,
 }
 
 std::uint32_t begin_packet() {
-    g_render_seq = g_render_packets.fetch_add(1);
+    static const bool needed = std::getenv("PS2_DRAW_VU1") != nullptr;
+    if (needed) g_render_seq = g_render_packets.fetch_add(1);
     return g_render_seq;
 }
 std::uint32_t packet_seq() { return g_render_seq; }
@@ -1627,7 +1874,7 @@ void state(ps2::state::Stream &s) {
     s.bytes(g_vu0_code, sizeof g_vu0_code);
     s.bytes(g_vu0_mem, sizeof g_vu0_mem);
     s.bytes(g_vu1_code, sizeof g_vu1_code);
-    s.bytes(g_vu1_mem, sizeof g_vu1_mem);
+    s.bytes(g_vu1_mem, kVu1MemBytes);
     if (s.loading()) {
         code_changed(0);
         code_changed(1);

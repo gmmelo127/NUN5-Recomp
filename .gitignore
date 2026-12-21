@@ -1,34 +1,39 @@
-# Releases e artefatos binarios nunca entram no Git (vao na aba Releases)
-releases/
-nao-enviar/
-
-# Grandes demais para o GitHub e gerados localmente
-**/toolchain/
-**/build/
-**/games/
-**/generated/
-**/states/
-
-# Artefatos de release e dados do usuario
-**/*.tar.xz
-**/*.tar.gz
-**/*.7z
-**/*.zip
-**/*.exe
+/games/
 *.iso
 *.chd
 *.cso
-*.ps2
-*.log
+*.zip
+*.7z
+*.rar
+
+/generated/
+/tools/
+/build/
+
 *.ppm
 *.wav
-*.png
-!android/app/src/main/res/**/*.png
-game_settings.ini
-game_settings.local.dev
+__pycache__/
+
+/third_party/wgpu-native/
+
+/dist/
+/work/
+
+# Local game data, savestates and developer artifacts
+/states/
+/capturas/
+/evidencias/
+/probe_tmp/
+/game_settings.ini
+/game_settings.local.dev
+*.ps2
+*.zst
+*.gs
+*.log
+
+# Editor/desktop metadata and Python bytecode
 .directory
 *.pyc
-__pycache__/
-local.properties
-.gradle/
-.cxx/
+# Assets de release locais (aba Releases do GitHub)
+/releases/
+/nao-enviar/

@@ -73,6 +73,9 @@ struct Options {
     std::uint64_t max_frames = 0;
     std::string misses_path;
     std::string disc_path;
+    // Optional extracted overlay folder (e.g. ntsc_data with DATA/DATA.CVM and
+    // DATA/NTSC_CCS.FLAG): files there replace same-path files from the base disc.
+    std::string disc_overlay_path;
     bool trace_iop_modules = false;
     bool trace_iop_hle = false;
     std::string frames_dir;
@@ -92,6 +95,10 @@ struct Options {
     std::vector<AxisPress> axis_presses;
     std::vector<Patch> patches;
     std::function<void()> on_vblank;
+    // Called on the emulation thread every few milliseconds of emulated time
+    // with the current emulated cycle count, so the host can pace the machine
+    // smoothly against real time/audio instead of sleeping once per vblank.
+    std::function<void(std::uint64_t)> on_pace;
     std::function<void(const std::string &name, const std::uint8_t *code, std::size_t size)> on_vu_program;
     std::string memcard_path;
     std::function<void()> on_memcard_saved;
@@ -187,6 +194,11 @@ bool anim_halfstep_here(std::uint32_t ra, std::uint32_t obj);
 bool anim_node_halfstep_here(std::uint32_t ra, std::uint32_t delta);
 bool anim_timeline_halfstep(std::uint32_t delta);
 void note_scene_delta(std::uint32_t delta);
+// PAL actor/CCS frame accumulator (unit_002E 0x001B8FFC) and scene/MAX
+// animation step (unit_002F 0x001BF9A0): preserve the authored wall speed
+// under NTSC 30 Hz logic (5/6 scale for the 25 Hz-compensated PAL data).
+std::uint32_t anim_step_accum(std::uint32_t actor, std::int32_t step);
+std::uint32_t scene_anim_step(std::uint32_t obj, std::uint32_t step);
 // ADV/cutscene 2D sprite frame advance (unit_011E obj+0x40): content rate.
 bool anim_2d_advance_here(std::uint32_t obj);
 // Sub-tick phase for continuous (float) animation clocks. Returns 0 on a
@@ -239,6 +251,12 @@ bool attach_window(const WindowTarget &target);
 void detach_window();
 void resize_window(std::uint32_t width, std::uint32_t height);
 bool present_frame(int mode = 0);
+bool direct_present();
+void set_android_surface(void *window, int width, int height);
+void set_screen_size(int width, int height);
+int max_upscale_for_screen();
+void set_android_video_settings(int upscale, int filter, int aniso);
+void set_android_aspect(const char *mode);
 void init_graphics();
 // Stops the optional hardware GS backend process (GSdx).
 void shutdown_graphics();

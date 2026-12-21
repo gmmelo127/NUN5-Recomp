@@ -42,7 +42,19 @@ echo "   cmake $(cmake --version | head -1 | awk '{print $3}'), ninja $(ninja --
 export CXX="$cxx"
 
 echo "== ISO"
-ISO="${1:-}"
+ISO=""
+ISO_JP="${ISO_JP:-}"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --iso-jp) ISO_JP="${2:-}"; shift 2 ;;
+    --iso-jp=*) ISO_JP="${1#*=}"; shift ;;
+    -h|--help)
+      echo "Uso: $0 [ISO_PAL.iso] [--iso-jp /caminho/ISO_JAPONESA.iso]"
+      echo "  --iso-jp  opcional: gera o patch de animacoes CCS 30fps a partir da ISO japonesa"
+      exit 0 ;;
+    *) [ -z "$ISO" ] && ISO="$1"; shift ;;
+  esac
+done
 if [ -z "$ISO" ]; then
   for candidate in jogo.iso ../jogo.iso ../../jogo.iso; do
     [ -f "$candidate" ] && { ISO=$candidate; break; }
@@ -53,6 +65,14 @@ if [ -z "$ISO" ]; then
   read -r ISO
 fi
 [ -f "$ISO" ] || die "ISO nao encontrada: $ISO"
+if [ -z "$ISO_JP" ] && [ -t 0 ]; then
+  printf "Adicionar ISO japonesa para atualizar as animacoes CCS (ultimate jutsus)?\n"
+  printf "Caminho da ISO japonesa (deixe vazio para pular): "
+  read -r ISO_JP || true
+fi
+if [ -n "$ISO_JP" ] && [ ! -f "$ISO_JP" ]; then
+  die "ISO japonesa nao encontrada: $ISO_JP"
+fi
 
 echo "== build (pode levar alguns minutos na primeira vez)"
 pn=()
@@ -81,6 +101,17 @@ if [ -x scripts/build_gsdx_backend.sh ]; then
     fi
   else
     echo "AVISO: clang++ nao encontrado; usando o raster por software (GSdx exige Clang)."
+  fi
+fi
+
+if [ -n "$ISO_JP" ]; then
+  echo "== patch de animacoes CCS (ISO japonesa)"
+  mkdir -p games/naruto
+  if python3 scripts/ntsc_ccs.py --pal "$ISO" --jp "$ISO_JP" --out games/naruto/ntsc_data; then
+    echo "Overlay gerado em games/naruto/ntsc_data (aplicado automaticamente em ./jogar.sh)."
+    echo "Para trocar a ISO japonesa depois, use Recomp Settings no jogo ou ./jogar.sh --adicionar-iso-jp <iso>."
+  else
+    echo "AVISO: nao foi possivel gerar o patch CCS; o jogo continua com as animacoes PAL."
   fi
 fi
 

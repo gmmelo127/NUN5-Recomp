@@ -10,6 +10,7 @@ set(PS2_GENERATED "" CACHE PATH "Folder with the C++ generated for a game")
 # shortcuts and the DEBUG settings section. Release builds (the default) do
 # not compile them in at all.
 option(PS2_DEV_BUILD "Build with developer/debug tools" OFF)
+option(PS2_A64_RECOMP "Recompile the game to ARM64 on the device/runtime (no game-derived code in the APK)" OFF)
 
 # The recompiled EE code is scalar integer/branch heavy; -march=native lets
 # the compiler use the host's BMI/shift instructions and better scheduling.
@@ -40,10 +41,12 @@ if(NOT EMSCRIPTEN AND NOT ANDROID)
 
     add_executable(vujit_dump recomp/vujit_dump.cpp runtime/src/vu_jit.cpp)
     target_include_directories(vujit_dump PRIVATE runtime/include runtime/src)
-    add_executable(vurecomp recomp/vurecomp.cpp)
+    add_executable(vurecomp recomp/vurecomp.cpp recomp/vu_extract.cpp)
     target_include_directories(vurecomp PRIVATE runtime/include)
     target_compile_options(vurecomp PRIVATE -Wall -Wextra)
 endif()
+
+find_package(ZLIB REQUIRED)
 
 add_library(ps2runtime STATIC
     runtime/src/memory.cpp
@@ -56,8 +59,9 @@ add_library(ps2runtime STATIC
     runtime/src/dmac.cpp
     runtime/src/vif.cpp
     runtime/src/vu_micro.cpp
-    runtime/src/vu_jit.cpp
+    runtime/src/vu_arena.cpp
     runtime/src/vu_jit_web.cpp
+    runtime/src/vu_recomp_a64.cpp
     runtime/src/ipu/ipu.cpp
     runtime/src/gs/gs.cpp
     runtime/src/gs/gsdx_ipc.cpp
@@ -79,14 +83,19 @@ add_library(ps2runtime STATIC
     runtime/src/menu/game_settings.cpp
     runtime/src/menu/menu_overlay.cpp)
 target_include_directories(ps2runtime PUBLIC runtime/include)
+target_link_libraries(ps2runtime PUBLIC ZLIB::ZLIB)
 target_include_directories(ps2runtime PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/menu" "${CMAKE_CURRENT_SOURCE_DIR}/runtime/src/menu" "${CMAKE_CURRENT_SOURCE_DIR}/runtime/src")
 target_compile_options(ps2runtime PRIVATE -Wall -Wextra)
 if(ANDROID)
-    target_compile_options(ps2runtime PRIVATE -O3 -fomit-frame-pointer -fno-semantic-interposition)
+    target_compile_options(ps2runtime PRIVATE -O3 -fomit-frame-pointer -fno-semantic-interposition -fvisibility=hidden -fno-stack-protector)
+    # Release Android build: the guest-memory diagnostics (watchpoints/pose map)
+    # add two loads and a branch to every inlined guest access. They are dev
+    # hooks driven by env vars; regular Android play never enables them.
+    target_compile_definitions(ps2runtime PUBLIC PS2_NO_MEM_HOOKS=1)
 endif()
 
 set(PS2_WGPU_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/wgpu-native" CACHE PATH "wgpu-native release folder")
-if(EMSCRIPTEN OR EXISTS "${PS2_WGPU_DIR}/lib/libwgpu_native.a" OR EXISTS "${PS2_WGPU_DIR}/lib/libwgpu_native.dll.a" OR EXISTS "${PS2_WGPU_DIR}/lib/libwgpu_native.so")
+if(NOT ANDROID AND (EMSCRIPTEN OR EXISTS "${PS2_WGPU_DIR}/lib/libwgpu_native.a" OR EXISTS "${PS2_WGPU_DIR}/lib/libwgpu_native.dll.a" OR EXISTS "${PS2_WGPU_DIR}/lib/libwgpu_native.so"))
     set(PS2_GS_WGSL "${CMAKE_BINARY_DIR}/gs_wgsl.cpp")
     add_custom_command(OUTPUT "${PS2_GS_WGSL}"
         COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_CURRENT_SOURCE_DIR}/runtime/src/gs/gpu/gs.wgsl -DOUT=${PS2_GS_WGSL} -DNAME=kGsShader -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed.cmake
@@ -126,6 +135,36 @@ if(EMSCRIPTEN OR EXISTS "${PS2_WGPU_DIR}/lib/libwgpu_native.a" OR EXISTS "${PS2_
     endif()
 endif()
 
+if(ANDROID)
+    # Android production uses the GPL GSdx Service for hardware rendering.
+    # Compiling out the internal WebGPU compute GS removes libwgpu_native.so
+    # from the APK and avoids its code/VRAM footprint in the main process.
+    target_sources(ps2runtime PRIVATE runtime/src/gs/gpu/gpu_stub.cpp)
+endif()
+
+if(NOT (ANDROID AND PS2_A64_RECOMP))
+    target_sources(ps2runtime PRIVATE
+        runtime/src/vu_jit.cpp
+        runtime/src/vu_jit_a64.cpp)
+endif()
+
+# ANCHOR_A64_VU_CMAKE
+if(PS2_A64_RECOMP)
+    if(PS2_GENERATED)
+        message(FATAL_ERROR "PS2_A64_RECOMP cannot be combined with PS2_GENERATED (game-derived code in the APK)")
+    endif()
+    target_sources(ps2runtime PRIVATE
+        recomp/r5900.cpp
+        recomp/analysis.cpp
+        recomp/elf.cpp
+        recomp/snr2.cpp
+        recomp/a64_codegen.cpp
+        recomp/vu_extract.cpp
+        runtime/src/jit/a64_runtime.cpp)
+    target_include_directories(ps2runtime PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/recomp")
+    target_compile_definitions(ps2runtime PUBLIC PS2_A64_RECOMP=1)
+endif()
+
 if(PS2_GENERATED)
     file(GLOB PS2_UNITS CONFIGURE_DEPENDS "${PS2_GENERATED}/*.cpp")
     add_library(ps2game STATIC ${PS2_UNITS})
@@ -133,7 +172,7 @@ if(PS2_GENERATED)
     target_link_libraries(ps2game PUBLIC ps2runtime)
     target_compile_options(ps2game PRIVATE ${PS2_MARCH_FLAG} -Wno-unused-label -Wno-unused-variable)
     if(ANDROID)
-        target_compile_options(ps2game PRIVATE -O3 -fomit-frame-pointer -fno-semantic-interposition)
+        target_compile_options(ps2game PRIVATE -O3 -fomit-frame-pointer -fno-semantic-interposition -fvisibility=hidden -fno-stack-protector)
     endif()
 
     if(EMSCRIPTEN)
@@ -156,28 +195,7 @@ if(PS2_GENERATED)
         return()
     endif()
 
-    if(ANDROID)
-        # Android: one shared library loaded by SDLActivity. It exports
-        # SDL_main (see host/main.cpp) and links the runtime plus the
-        # generated game code compiled for arm64.
-        if(NOT TARGET SDL2::SDL2)
-            message(FATAL_ERROR "SDL2::SDL2 is missing; add the SDL2 source subdirectory before this project")
-        endif()
-        add_library(main SHARED host/main.cpp host/window.cpp)
-        target_include_directories(main PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/runtime/src")
-        target_compile_definitions(main PRIVATE PS2_WINDOW)
-        target_compile_options(main PRIVATE -Wall -Wextra -Wno-unused-parameter)
-        target_link_libraries(main PRIVATE ps2game ps2runtime SDL2::SDL2 android log)
-        # NDK r27 defaults to 4 KB LOAD alignment; Android 15+ 16 KB devices
-        # (and the compatibility checker) require 16 KB.
-        target_link_options(main PRIVATE
-            "-Wl,-z,max-page-size=16384"
-            "-Wl,-z,common-page-size=16384"
-            "-Wl,-Bsymbolic-functions")
-        set_target_properties(main PROPERTIES OUTPUT_NAME "main")
-        return()
-    endif()
-
+    if(NOT ANDROID)
     add_executable(ps2run host/main.cpp)
     target_link_libraries(ps2run PRIVATE ps2game ps2runtime)
     target_include_directories(ps2run PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/runtime/src")
@@ -210,6 +228,41 @@ if(PS2_GENERATED)
             target_sources(ps2run PRIVATE host/window.cpp)
             target_compile_definitions(ps2run PRIVATE PS2_WINDOW)
             target_link_libraries(ps2run PRIVATE SDL2::SDL2)
+            if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+                find_package(PkgConfig QUIET)
+                if(PkgConfig_FOUND)
+                    pkg_check_modules(PIPEWIRE QUIET IMPORTED_TARGET libpipewire-0.3)
+                    if(PIPEWIRE_FOUND)
+                        target_compile_definitions(ps2run PRIVATE PS2_PIPEWIRE_AUDIO=1)
+                        target_link_libraries(ps2run PRIVATE PkgConfig::PIPEWIRE)
+                        message(STATUS "ps2run: PipeWire low-latency audio enabled")
+                    endif()
+                endif()
+            endif()
         endif()
     endif()
+    endif()
+endif()
+
+if(ANDROID)
+    # Android: one shared library loaded by SDLActivity. It links the generic
+    # runtime; with PS2_A64_RECOMP the game is compiled to ARM64 on device,
+    # otherwise ps2game carries legacy precompiled code (local testing only).
+    if(NOT TARGET SDL2::SDL2)
+        message(FATAL_ERROR "SDL2::SDL2 is missing; add the SDL2 source subdirectory first")
+    endif()
+    add_library(main SHARED host/main.cpp host/window.cpp)
+    target_include_directories(main PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/runtime/src")
+    target_compile_definitions(main PRIVATE PS2_WINDOW)
+    target_compile_options(main PRIVATE -Wall -Wextra -Wno-unused-parameter)
+    if(TARGET ps2game)
+        target_link_libraries(main PRIVATE ps2game ps2runtime SDL2::SDL2 android log aaudio)
+    else()
+        target_link_libraries(main PRIVATE ps2runtime SDL2::SDL2 android log aaudio)
+    endif()
+    target_link_options(main PRIVATE
+        "-Wl,-z,max-page-size=16384"
+        "-Wl,-z,common-page-size=16384"
+        "-Wl,-Bsymbolic-functions")
+    set_target_properties(main PROPERTIES OUTPUT_NAME "main")
 endif()

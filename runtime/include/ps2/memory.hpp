@@ -17,7 +17,14 @@ inline constexpr std::uint32_t kRamSize = 32u << 20;
 inline constexpr std::uint32_t kScratchpadBase = 0x70000000u;
 inline constexpr std::uint32_t kScratchpadSize = 16u << 10;
 
-extern std::uint8_t g_ram[];
+#if defined(__GNUC__) || defined(__clang__)
+#define PS2_HIDDEN __attribute__((visibility("hidden")))
+#else
+#define PS2_HIDDEN
+#endif
+// Hidden visibility lets the compiler address these globals PC-relative
+// (adrp+add) instead of loading their GOT slots on every guest memory access.
+extern PS2_HIDDEN std::uint8_t g_ram[];
 
 // Pose interpolation: object identity captured at the packet builder.
 std::uint32_t object_for_addr(std::uint32_t addr);
@@ -34,7 +41,7 @@ struct PoseChunkView { std::uint32_t dest, src, count, mat, m[16], data[96]; };
 const void *pose_chunks_raw();
 std::size_t pose_chunks_size();
 void pose_map_clear();
-extern std::uint8_t g_spr[];
+extern PS2_HIDDEN std::uint8_t g_spr[];
 
 // One-shot bitmask for the debug paths below. The guest memory accessors are
 // the hottest helpers in the recompiled code; testing a single word keeps the
@@ -52,7 +59,7 @@ extern std::uint32_t g_mem_flags;
 // Fast one-byte mirrors of the diagnostic-hook groups in g_mem_flags. The
 // memory accessors test these so the common (no hooks) path is a byte load +
 // conditional branch; update_mem_hooks() must be called after changing flags.
-extern std::uint8_t g_read_hooks, g_watch_hooks, g_store_hooks;
+extern PS2_HIDDEN std::uint8_t g_read_hooks, g_watch_hooks, g_store_hooks;
 void update_mem_hooks();
 
 extern bool g_watch_on;
@@ -93,8 +100,12 @@ bool st128_slow(std::uint32_t a, const Reg128 &v);
 
 template <typename T>
 PS2_MEM_INLINE bool watched(std::uint32_t a, std::uint32_t v) {
+#if !defined(PS2_NO_MEM_HOOKS)
     if (g_watch_hooks) [[unlikely]]
         return watched_slow(a, v);
+#else
+    (void)a; (void)v;
+#endif
     return false;
 }
 
@@ -129,7 +140,11 @@ template <typename T>
 PS2_MEM_INLINE void store(void *p, T v) { std::memcpy(p, &v, sizeof v); }
 
 PS2_MEM_INLINE void read_watched(std::uint32_t a) {
+#if !defined(PS2_NO_MEM_HOOKS)
     if (g_read_hooks) [[unlikely]] read_watched_slow(a);
+#else
+    (void)a;
+#endif
 }
 
 PS2_MEM_INLINE std::uint8_t ld8(std::uint32_t a) {
@@ -168,45 +183,55 @@ PS2_MEM_INLINE void ld128(std::uint32_t a, Reg128 &out) {
 }
 
 PS2_MEM_INLINE void st8(std::uint32_t a, std::uint8_t v) {
+#if !defined(PS2_NO_MEM_HOOKS)
     if (g_watch_hooks) [[unlikely]] {
         if (watched_slow(a, v)) return;
     }
+#endif
     if (a < kRamSize) [[likely]] { g_ram[a] = v; return; }
     if ((a >> 14) == (kScratchpadBase >> 14)) { g_spr[a & (kScratchpadSize - 1)] = v; return; }
     slow_st8(a, v);
 }
 
 PS2_MEM_INLINE void st16(std::uint32_t a, std::uint16_t v) {
+#if !defined(PS2_NO_MEM_HOOKS)
     if (g_watch_hooks) [[unlikely]] {
         if (watched_slow(a, v)) return;
     }
+#endif
     if (a < kRamSize) [[likely]] { store(g_ram + a, v); return; }
     if ((a >> 14) == (kScratchpadBase >> 14)) { store(g_spr + (a & (kScratchpadSize - 1)), v); return; }
     slow_st16(a, v);
 }
 
 PS2_MEM_INLINE void st32(std::uint32_t a, std::uint32_t v) {
+#if !defined(PS2_NO_MEM_HOOKS)
     if (g_store_hooks) [[unlikely]] {
         if (st32_slow(a, v)) return;
     }
+#endif
     if (a < kRamSize) [[likely]] { store(g_ram + a, v); return; }
     if ((a >> 14) == (kScratchpadBase >> 14)) { store(g_spr + (a & (kScratchpadSize - 1)), v); return; }
     slow_st32(a, v);
 }
 
 PS2_MEM_INLINE void st64(std::uint32_t a, std::uint64_t v) {
+#if !defined(PS2_NO_MEM_HOOKS)
     if (g_watch_hooks) [[unlikely]] {
         if (watched_slow(a, static_cast<std::uint32_t>(v))) return;
     }
+#endif
     if (a < kRamSize) [[likely]] { store(g_ram + a, v); return; }
     if ((a >> 14) == (kScratchpadBase >> 14)) { store(g_spr + (a & (kScratchpadSize - 1)), v); return; }
     slow_st64(a, v);
 }
 
 PS2_MEM_INLINE void st128(std::uint32_t a, const Reg128 &v) {
+#if !defined(PS2_NO_MEM_HOOKS)
     if (g_store_hooks) [[unlikely]] {
         if (st128_slow(a, v)) return;
     }
+#endif
     if (a < kRamSize) [[likely]] { std::memcpy(g_ram + a, &v, 16); return; }
     if ((a >> 14) == (kScratchpadBase >> 14)) { std::memcpy(g_spr + (a & (kScratchpadSize - 1)), &v, 16); return; }
     slow_st128(a, v);

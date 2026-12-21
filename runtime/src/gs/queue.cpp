@@ -358,7 +358,12 @@ void Ring::post(Type type, std::uint32_t arg0, std::uint32_t arg1, const void *d
     // only touch the futex word when the other side is actually sleeping.
     // Atomic exchange/fetch_add outlined to libc helpers on baseline arm64 and
     // was ~7% of the app's cycles during FMV.
-    if (consumer_waiting_.load(std::memory_order_acquire)) {
+    // Plain GIF packets are coalesced: the render thread wakes on its short
+    // wait timeout or immediately on kPresent, and drains the accumulated
+    // packets in one batch. Waking for every kick cost a futex syscall per
+    // GIF packet on the VU thread (most of xgkick time).
+    const bool wake_consumer = !(this == &g_render && type == kGif);
+    if (wake_consumer && consumer_waiting_.load(std::memory_order_acquire)) {
         posted_.store(posted_.load(std::memory_order_relaxed) + 1, std::memory_order_release);
         consumer_waiting_.store(0, std::memory_order_release);
         notify(posted_);

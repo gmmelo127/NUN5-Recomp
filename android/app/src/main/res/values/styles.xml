@@ -2,6 +2,11 @@
 <resources>
     <!-- Base application theme. -->
     <style name="AppTheme" parent="android:Theme.NoTitleBar.Fullscreen">
-        <!-- Customize your theme here. -->
+        <item name="android:alertDialogTheme">@style/AppAlertDialog</item>
+        <item name="android:dialogTheme">@style/AppAlertDialog</item>
+    </style>
+    <!-- Dark, readable dialogs with the app's orange accent on every Android version. -->
+    <style name="AppAlertDialog" parent="android:Theme.Material.Dialog.Alert">
+        <item name="android:colorAccent">#FFFFB45E</item>
     </style>
 </resources>

@@ -414,6 +414,7 @@ struct HudPromptPatch {
     std::uint64_t bitblt = 0, trxpos = 0, trxreg = 0;
     std::uint32_t offset = 0;   // pixels already seen in the current image tag
     bool hit = false;
+    bool dry = false;           // probe the packet without allocating a copy
 
     static bool wants_packed(std::uint32_t reg, const Reg128 &q) {
         const std::uint32_t eff = (reg == 0xEu) ? (static_cast<std::uint32_t>(q.d[1]) & 0xFFu) : reg;
@@ -455,7 +456,7 @@ struct HudPromptPatch {
         for (std::uint32_t y = std::max(first, y0); y < std::min(last, y1); ++y) {
             const std::uint32_t at = y * 512u + x0;
             if (at < offset || at + (x1 - x0) > offset + pixels) continue;
-            std::memset(out + (at - offset), clear, x1 - x0);
+            if (!dry) std::memset(out + (at - offset), clear, x1 - x0);
             hit = true;
         }
         offset += pixels;
@@ -481,17 +482,28 @@ void render(int path, const std::uint8_t *data, std::uint32_t qwc) {
     std::vector<std::uint8_t> patched;
     const std::uint8_t *packet = data;
     if (hud_prompt_patch_enabled() && qwc >= 2048u) {
-        HudPromptPatch patch;
-        patch.bitblt = gs::g_state.bitbltbuf;
-        patch.trxpos = gs::g_state.trxpos;
-        patch.trxreg = gs::g_state.trxreg;
-        patched.assign(data, data + static_cast<std::size_t>(qwc) * 16u);
+        // Almost every large packet is vertex/image data unrelated to the HUD
+        // sheet; probe first and only allocate/copy the rare packet that hits.
+        HudPromptPatch probe;
+        probe.dry = true;
+        probe.bitblt = gs::g_state.bitbltbuf;
+        probe.trxpos = gs::g_state.trxpos;
+        probe.trxreg = gs::g_state.trxreg;
         Path pre = g_paths[path];
         const bool xyz_saved = g_xyz_on;
         g_xyz_on = false;   // the pre-pass is not a real draw packet
-        walk(pre, patched.data(), qwc, patch);
+        walk(pre, data, qwc, probe);
+        if (probe.hit) {
+            patched.assign(data, data + static_cast<std::size_t>(qwc) * 16u);
+            HudPromptPatch patch;
+            patch.bitblt = gs::g_state.bitbltbuf;
+            patch.trxpos = gs::g_state.trxpos;
+            patch.trxreg = gs::g_state.trxreg;
+            Path pre2 = g_paths[path];
+            walk(pre2, patched.data(), qwc, patch);
+            if (patch.hit) packet = patched.data();
+        }
         g_xyz_on = xyz_saved;
-        if (patch.hit) packet = patched.data();
     }
     gs::gsdx_ipc::send_gif(path, packet, qwc);
     const auto t1 = timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};

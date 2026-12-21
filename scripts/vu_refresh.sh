@@ -14,6 +14,9 @@ generated="$ROOT/generated/naruto"
 native="$ROOT/build/native-naruto"
 [ -d "$vu" ] && [ -d "$generated" ] || exit 0
 [ -x "$ROOT/build/tools/vurecomp" ] || exit 0
+# New builds precompile VU1/VU0 directly from the ELF (see port.sh [5/6]).
+# Nothing is left to refresh from recorded snapshots in that mode.
+[ -f "$generated/vu_auto_table.cpp" ] && exit 0
 
 manifest="$vu/.manifest"
 stamp() {

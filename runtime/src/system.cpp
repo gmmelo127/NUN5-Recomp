@@ -31,6 +31,7 @@
 #include <windows.h>
 #endif
 
+#include <zlib.h>
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -312,6 +313,81 @@ bool anim_node_halfstep_here(std::uint32_t ra, std::uint32_t delta) {
         }
     }
     return ok;
+}
+
+namespace {
+bool ntsc_ccs_assets() {
+    // Set by the extracted ISO tree that carries the NTSC-J 30 fps CCS
+    // animation streams ported into DATA/DATA.CVM (or explicitly by env).
+    static const bool on = [] {
+        if (const char *e = std::getenv("PS2_NTSC_CCS")) return e[0] != '\0' && e[0] != '0';
+        std::error_code ec;
+        if (!g_options.disc_overlay_path.empty() &&
+            std::filesystem::exists(std::filesystem::path(g_options.disc_overlay_path) / "DATA" / "NTSC_CCS.FLAG", ec))
+            return true;
+        const std::string &path = g_options.disc_path;
+        if (path.empty()) return false;
+        return std::filesystem::exists(std::filesystem::path(path) / "DATA" / "NTSC_CCS.FLAG", ec);
+    }();
+    return on;
+}
+}
+
+std::uint32_t anim_step_accum(std::uint32_t actor, std::int32_t step_in) {
+    const std::uint32_t raw = ld16(actor + 158u);
+    const bool ntsc_assets = ntsc_ccs_assets();
+    // Legacy path: vanilla PAL assets on --ntsc (25 Hz CCS on 30 Hz logic)
+    // still need the 5/6 scale; keep it for compatibility unless the ported
+    // 30 fps streams are selected. Android uses the PAL ISO assets (and the
+    // same legacy scale when the game boots in NTSC mode).
+    const bool scale_pal = !ntsc_assets && !g_options.pal;
+    // Native 30 fps CCS streams (or native --pal) use the original engine
+    // accumulator: one baked frame per 30 Hz logic tick. Only the 60 Hz retime
+    // runs two logic updates per field and needs an exact 1/2 step.
+    if (!scale_pal && !(ntsc_assets && g_retime_active)) {
+        const std::int32_t acc = static_cast<std::int16_t>(raw);
+        const std::int32_t sum = acc + step_in;
+        const std::int32_t delta = sum >> 8;
+        const std::int16_t newacc = static_cast<std::int8_t>(static_cast<std::uint8_t>(sum & 0xFF));
+        st16(actor + 158u, static_cast<std::uint16_t>(newacc));
+        return static_cast<std::uint32_t>(delta);
+    }
+    // Exact rational step with a per-actor remainder (the original 8-bit
+    // accumulator cannot carry fractional steps on its own):
+    //   ported NTSC assets under 60 Hz retime: 1/2 (6/12) per update
+    //   legacy PAL assets under --ntsc:         5/6 (10/12), or 5/12 under retime
+    static std::map<std::uint32_t, std::int32_t> rem;
+    std::int32_t &r = rem[actor];
+    const std::int32_t mul = ntsc_assets ? 6 : (g_retime_active ? 5 : 10);
+    const long long num = static_cast<long long>(step_in) * mul + r;
+    long long q = num / 12;
+    long long rr = num % 12;
+    if (rr < 0) { rr += 12; --q; }
+    r = static_cast<std::int32_t>(rr);
+    const std::int32_t acc = static_cast<std::int32_t>(raw & 0xFFu);
+    const std::int32_t sum = acc + static_cast<std::int32_t>(q);
+    std::int32_t delta = sum / 256;
+    std::int32_t nr = sum - delta * 256;
+    if (nr < 0) { nr += 256; --delta; }
+    st16(actor + 158u, static_cast<std::uint16_t>(nr));
+    return static_cast<std::uint32_t>(delta);
+}
+
+std::uint32_t scene_anim_step(std::uint32_t obj, std::uint32_t step) {
+    // PAL scene/MAX timelines store 0x133/0x170 (1.2x/1.44x of 0x100) as
+    // their per-tick step so the authored 30 fps animation keeps its wall
+    // speed while PAL logic ticks at 25 Hz.  Under NTSC mode the logic ticks
+    // at 30 Hz, so those compensated steps play 20% fast and drift ahead of
+    // the real-time SOUND.AFS stream (title intro, ADV scenes).  Scale the
+    // compensated range by 25/30 (5/6) with a per-object remainder; leave
+    // 0x100 gameplay timelines and native PAL untouched.
+    if (g_options.pal || step < 0x120u || step > 0x200u) return step;
+    static std::map<std::uint32_t, std::int64_t> rem;
+    std::int64_t &r = rem[obj];
+    const std::int64_t num = static_cast<std::int64_t>(step) * 5 + r;
+    const std::int64_t q = num / 6;
+    r = num % 6;
+    return static_cast<std::uint32_t>(q);
 }
 
 // Last delta seen by the scene-graph timeline loop (unit_002F 0x001BCB70).
@@ -1347,7 +1423,7 @@ void vblank() {
         if (id > 0) kernel::force_wake(id);
     }
     const bool native_pal = g_options.pal;
-    gen::g_time_scale = (!g_retime_enabled || native_pal) ? 1.0f : g_retime_scale;
+    gen::g_time_scale = (!g_retime_enabled || native_pal) ? anim_dt_scale() : g_retime_scale;
     const bool retime = g_retime_enabled && !native_pal;
     // g_retime_active means "the retime is driving the logic THIS frame", not
     // just "enabled". During loads/transitions the beat gate turns the extra
@@ -1964,7 +2040,7 @@ void vblank() {
             std::uint32_t w = 0, h = 0;
             std::uint64_t fb = 0;
             if (gs::display(rgba, w, h)) fb = fnv(rgba.data(), rgba.size() * 4, 1469598103934665603ull);
-            const std::uint64_t v1 = fnv(g_vu1_mem, sizeof g_vu1_mem, 1469598103934665603ull);
+            const std::uint64_t v1 = fnv(g_vu1_mem, kVu1MemBytes, 1469598103934665603ull);
             const std::uint64_t v0 = fnv(g_vu0_mem, sizeof g_vu0_mem, 1469598103934665603ull);
             std::fprintf(fp, "%llu,%016llx,%016llx,%016llx,%llu\n",
                          (unsigned long long)g_frames, (unsigned long long)fb,
@@ -2422,7 +2498,27 @@ std::uint64_t scheduled_at(int event) {
     return UINT64_MAX;
 }
 
+namespace {
+constexpr std::uint64_t kPaceSliceCycles = kEeClock / 250u;  // 4 ms of emulated time
+std::uint64_t g_pace_next = 0;
+}
+
+// Called from the run loop and from branch preemption inside a long guest
+// routine; without the latter a 25 Hz logic update can execute several ms of
+// emulated time (and wall time on slower cores) without giving the host's
+// pacing/audio callback a chance to run.
+void check_pace() {
+    if (!g_options.on_pace) return;
+    const std::uint64_t pt = now();
+    if (g_pace_next == 0 || pt + kPaceSliceCycles < g_pace_next) g_pace_next = pt;
+    if (pt < g_pace_next) return;
+    const std::uint64_t steps = (pt - g_pace_next) / kPaceSliceCycles + 1u;
+    g_pace_next += steps * kPaceSliceCycles;
+    g_options.on_pace(pt);
+}
+
 bool preempt(Cpu &c) {
+    check_pace();
     run_due_events();
     refill(c);
     return g_halted || g_state_request || kernel::must_unwind();
@@ -2474,6 +2570,9 @@ void apply_fov() { apply_fov_impl(); }
 namespace {
 
 constexpr char kStateMagic[8] = {'P', 'S', '2', 'S', 'T', 'A', 'T', 'E'};
+// Compact container around the raw machine state (zlib). Files with the old
+// raw PS2STATE header are still accepted by load_state().
+constexpr char kStatePackMagic[8] = {'N', '5', 'S', 'T', 'Z', '0', '1', '\0'};
 constexpr std::uint32_t kStateVersion = 3;
 
 std::function<void()> event_action(int id, std::uint64_t at) {
@@ -2517,7 +2616,16 @@ void machine_state(state::Stream &s) {
     s.pod(g_given);
     s.pod(g_frames);
     s.pod(g_iop_synced);
-    s.pod(g_options.pal);
+    {
+        // The video mode is detected by the game at boot (this PAL release
+        // runs native 50 Hz / 25 logic updates). Old savestates created while
+        // the PAL->NTSC video-mode patch was active stored pal=false; keep the
+        // current boot mode on load so cutscenes stay in step with the 48 kHz
+        // audio stream.
+        const bool current_pal = g_options.pal;
+        s.pod(g_options.pal);
+        if (s.loading()) g_options.pal = current_pal;
+    }
     s.vec(g_events, [&s](Event &e) {
         s.pod(e.id);
         s.pod(e.at);
@@ -2543,10 +2651,29 @@ bool save_state(const std::string &path) {
     try {
         state::Writer w;
         machine_state(w);
+        const std::size_t rawSize = w.out.size();
+        uLongf compCap = compressBound(static_cast<uLong>(rawSize));
+        std::vector<Bytef> comp(compCap);
+        const int zr = compress2(comp.data(), &compCap,
+                                 reinterpret_cast<const Bytef *>(w.out.data()),
+                                 static_cast<uLong>(rawSize), 6);
+        if (zr != Z_OK) throw std::runtime_error("zlib compression failed");
+        const std::uint64_t compSize = static_cast<std::uint64_t>(compCap);
         std::ofstream out(path, std::ios::binary);
-        out.write(reinterpret_cast<const char *>(w.out.data()), static_cast<std::streamsize>(w.out.size()));
+        out.write(kStatePackMagic, sizeof kStatePackMagic);
+        auto write_u64le = [&out](std::uint64_t v) {
+            unsigned char b[8];
+            for (int i = 0; i < 8; ++i) { b[i] = static_cast<unsigned char>(v & 0xFFu); v >>= 8; }
+            out.write(reinterpret_cast<const char *>(b), 8);
+        };
+        write_u64le(rawSize);
+        write_u64le(compSize);
+        out.write(reinterpret_cast<const char *>(comp.data()), static_cast<std::streamsize>(compSize));
         if (!out) throw std::runtime_error("cannot write " + path);
-        std::fprintf(stderr, "[state] saved frame %llu to %s (%zu KB)\n", static_cast<unsigned long long>(g_frames), path.c_str(), w.out.size() >> 10);
+        std::fprintf(stderr, "[state] saved frame %llu to %s (%zu KB -> %zu KB, %.1f%%)\n",
+                     static_cast<unsigned long long>(g_frames), path.c_str(), rawSize >> 10,
+                     static_cast<std::size_t>(compSize) >> 10,
+                     rawSize ? 100.0 * static_cast<double>(compSize) / static_cast<double>(rawSize) : 0.0);
         return true;
     } catch (const std::exception &e) {
         std::fprintf(stderr, "[state] cannot save: %s\n", e.what());
@@ -2597,6 +2724,38 @@ bool load_state(const std::string &path) {
         std::fprintf(stderr, "[state] cannot open %s\n", path.c_str());
         return false;
     }
+    char magic[8] = {};
+    if (!in.read(magic, sizeof magic)) {
+        std::fprintf(stderr, "[state] cannot read %s\n", path.c_str());
+        return false;
+    }
+    if (std::memcmp(magic, kStatePackMagic, sizeof magic) == 0) {
+        auto read_u64le = [&in, &path](std::uint64_t &v) -> bool {
+            unsigned char b[8];
+            if (!in.read(reinterpret_cast<char *>(b), 8)) return false;
+            v = 0;
+            for (int i = 7; i >= 0; --i) v = (v << 8) | b[i];
+            return true;
+        };
+        std::uint64_t rawSize = 0, compSize = 0;
+        if (!read_u64le(rawSize) || !read_u64le(compSize) || rawSize > (256ull << 20) || compSize == 0) {
+            std::fprintf(stderr, "[state] corrupt compressed state header: %s\n", path.c_str());
+            return false;
+        }
+        std::vector<Bytef> comp(static_cast<std::size_t>(compSize));
+        if (!in.read(reinterpret_cast<char *>(comp.data()), static_cast<std::streamsize>(compSize))) {
+            std::fprintf(stderr, "[state] compressed state truncated: %s\n", path.c_str());
+            return false;
+        }
+        std::vector<std::uint8_t> raw(static_cast<std::size_t>(rawSize));
+        uLongf destLen = static_cast<uLongf>(rawSize);
+        if (uncompress(raw.data(), &destLen, comp.data(), static_cast<uLong>(compSize)) != Z_OK || destLen != rawSize) {
+            std::fprintf(stderr, "[state] cannot decompress state: %s\n", path.c_str());
+            return false;
+        }
+        return load_state(raw.data(), raw.size());
+    }
+    in.seekg(0, std::ios::beg);
     const std::vector<std::uint8_t> data{std::istreambuf_iterator<char>(in), {}};
     return load_state(data.data(), data.size());
 }
@@ -2686,6 +2845,7 @@ void boot(std::uint32_t entry, const std::vector<std::string> &args) {
     init_watch();
     hw::reset();
     kernel::reset();
+    disc::set_overlay_root(g_options.disc_overlay_path);
     if (!g_options.disc_path.empty() && !disc::open(g_options.disc_path))
         std::fprintf(stderr, "[ee] cannot open disc image %s\n", g_options.disc_path.c_str());
     iop::set_trace(g_options.trace_iop_modules, g_options.trace_iop_hle);
@@ -2712,13 +2872,18 @@ int run() {
     Cpu &c = g_cpu;
     {
         const char *ntsc = std::getenv("PS2_60FPS_NTSC");
-        gen::g_time_scale = g_retime_enabled ? g_retime_scale : 1.0f;
+        gen::g_time_scale = g_retime_enabled ? g_retime_scale : anim_dt_scale();
         std::fprintf(stderr, "[retime] mode %s (scale %.4f) PS2_60FPS=%s PS2_60FPS_NTSC=%s\n",
                      retime_label(), gen::g_time_scale,
                      std::getenv("PS2_60FPS") ? "1" : "(unset)", ntsc ? ntsc : "(unset)");
     }
     if (!g_resumed) set_budget(c, kMaxSlice);
+    // Smooth real-time pacing: host callback every 4 ms of emulated time.
+    // Sleeping in sub-frame slices keeps audio burst latency small instead of
+    // queueing a whole 20 ms field at once.
+    g_pace_next = now() + kPaceSliceCycles;
     while (!g_halted) {
+        check_pace();
         if (g_state_action.load(std::memory_order_acquire)) {
             if (const int action = g_state_action.exchange(0)) {
                 std::string path;
@@ -2829,6 +2994,26 @@ bool attach_window(const WindowTarget &t) { return gs::attach_window(static_cast
 void detach_window() { gs::detach_window(); }
 void resize_window(std::uint32_t width, std::uint32_t height) { gs::resize_window(width, height); }
 bool present_frame(int mode) { return gs::present(mode); }
+bool direct_present() { return gs::gsdx_ipc::direct_present(); }
+void set_android_surface(void *window, int width, int height) { gs::gsdx_ipc::set_android_surface(window, width, height); }
+void set_screen_size(int width, int height) { gs::gsdx_ipc::set_screen_size(width, height); }
+int max_upscale_for_screen() { return gs::gsdx_ipc::max_upscale_for_screen(); }
+void set_android_video_settings(int upscale, int filter, int aniso) {
+    gs::gsdx_ipc::set_upscale_preference(upscale);
+    g_options.filter = filter;
+    g_options.aniso = aniso;
+    gs::gsdx_ipc::set_filter(filter < 0 ? 2 : filter == 0 ? 0 : 1, aniso);
+}
+void set_android_aspect(const char *mode) {
+    const char *m = mode ? mode : "Auto";
+    int code = 0; // Auto -> Stretch (FOV follows the device aspect)
+    float ratio = 16.0f / 9.0f;
+    if (std::strcmp(m, "16:9") == 0) code = 3;
+    else if (std::strcmp(m, "4:3") == 0) code = 2;
+    else if (std::strcmp(m, "21:9") == 0) code = 5;
+    else if (std::strcmp(m, "32:9") == 0) { code = 8; ratio = 32.0f / 9.0f; }
+    gs::gsdx_ipc::set_aspect(code, ratio);
+}
 void init_graphics() { gs::init(); }
 void shutdown_graphics() { gs::shutdown_graphics(); }
 void start_render_thread() { gs::start_thread(); }

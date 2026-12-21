@@ -215,13 +215,19 @@ else
 fi
 
 echo "== [5/6] vector unit programs"
-if [ -f "$ROOT/scripts/vu1_manifest.txt" ]; then
-  "$tools/vurecomp" --scan "$elf" "$ROOT/scripts/vu1_manifest.txt" "$game/vu1" | tail -1
-fi
-if compgen -G "$game/vu1/*.bin" > /dev/null; then
-  "$tools/vurecomp" "$game/vu1" "$generated" | tail -1
+if "$tools/vurecomp" --elf "$elf" "$generated" 2>&1 | sed 's/^/  /'; then
+  :
 else
-  echo "none recorded, the native runner interprets them and the page compiles them on the fly"
+  # Fallback for executables without an embedded VU MPG archive: use the
+  # recorded snapshots/manifest from exploration, if any.
+  if [ -f "$ROOT/scripts/vu1_manifest.txt" ]; then
+    "$tools/vurecomp" --scan "$elf" "$ROOT/scripts/vu1_manifest.txt" "$game/vu1" | tail -1
+  fi
+  if compgen -G "$game/vu1/*.bin" > /dev/null; then
+    "$tools/vurecomp" "$game/vu1" "$generated" | tail -1
+  else
+    echo "none recorded, the native runner interprets them and the page compiles them on the fly"
+  fi
 fi
 
 echo "== [6/6] builds"

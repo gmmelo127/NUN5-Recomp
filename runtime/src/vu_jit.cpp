@@ -1699,7 +1699,10 @@ bool Translator::lower(std::uint32_t w, std::uint32_t pc) {
 void Translator::instruction(std::uint32_t pc, std::uint32_t following) {
     const std::uint32_t lo = word(pc), hi = word(pc + 4);
     const Up u = decode_upper(hi);
-    const bool flags_live = any_status_ ? true : (any_flags_ && out_live(pc));
+    // MAC/status are architectural state that survives between microprograms:
+    // always emit flag writes (matching vurecomp/hardware), even when the
+    // value is not read again inside this translated region.
+    const bool flags_live = true;
     const LowerInfo &li = lowers_[pc];
 
     c_.get(kT);

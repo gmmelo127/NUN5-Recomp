@@ -22,6 +22,9 @@ using Probe = std::function<bool(std::uint64_t offset, std::size_t size)>;
 
 bool open(const std::string &path);
 bool open(const std::string &name, std::uint64_t size, Reader reader, Probe probe = {});
+// Optional overlay directory: files inside it replace same-path files from the
+// base ISO/folder (used by the NTSC CCS overlay without rebuilding the ISO).
+void set_overlay_root(const std::string &root);
 bool is_open();
 bool read(std::uint32_t sector, std::uint32_t count, void *out);
 bool ready(std::uint32_t sector, std::uint32_t count);

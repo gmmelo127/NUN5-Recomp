@@ -1,5 +1,7 @@
 #!/bin/sh
-# Installs the local APK and pushes the user's game data via adb.
+# Installs the local APK and (for development) pushes game data via adb into
+# the public Documents/NUN Recomp folder. Normal users can select the ISO in
+# the app (ADICIONAR ISO) instead.
 #
 #   scripts/android/install_android.sh [serial]
 #
@@ -10,7 +12,7 @@ set -e
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 ADB=${ADB:-adb}
 PKG=com.nun5.recomp
-REMOTE=/sdcard/Android/data/$PKG/files
+REMOTE="/sdcard/Documents/NUN Recomp"
 APK=${PS2_APK:-$ROOT/android/app/build/outputs/apk/release/app-release.apk}
 ELF=${PS2_ELF:-$ROOT/games/naruto/patched/SLES_556.05}
 ISO=${PS2_ISO:-$ROOT/jogo.iso}
@@ -27,7 +29,7 @@ fi
 
 "$ADB" install -r "$APK"
 "$ADB" shell svc power stayon usb
-"$ADB" shell mkdir -p "$REMOTE"
+"$ADB" shell "mkdir -p '$REMOTE'"
 
 for pair in "$ELF:SLES_556.05" "$ISO:jogo.iso" "$PATCHES:patches.txt" "$MEMCARD:memcard.ps2"; do
     src=${pair%%:*}
@@ -37,7 +39,8 @@ for pair in "$ELF:SLES_556.05" "$ISO:jogo.iso" "$PATCHES:patches.txt" "$MEMCARD:
         "$ADB" push "$src" "$REMOTE/$dst"
     fi
 done
+"$ADB" shell "printf 'id=SLES-55605\ntitle=Naruto Shippuden: Ultimate Ninja 5\niso=jogo.iso\nelf=SLES_556.05\n' > '$REMOTE/recompiled.txt'"
 
 "$ADB" shell am force-stop "$PKG"
-"$ADB" shell am start -n "$PKG/com.nun5.recomp.MainActivity"
-echo "started; logs: $ADB logcat -s SDL:V"
+"$ADB" shell am start -n "$PKG/com.nun5.recomp.LauncherActivity"
+echo "started; select JOGAR in the launcher; logs: $ADB logcat -s SDL:V"

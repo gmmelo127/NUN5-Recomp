@@ -1,6 +1,6 @@
 {
   "title": "RECOMP SETTINGS",
-  "subtitle": "Naruto Shippuden: Ultimate Ninja 5 · v0.2",
+  "subtitle": "Naruto Shippuden: Ultimate Ninja 5 · v0.3",
   "footer": "UP/DOWN Select   LEFT/RIGHT Change   R1/L1 Section   X Apply   A Close",
   "note": "As configuracoes so sao salvas ao apertar X (Apply). Alteracoes pendentes aparecem como NAO SALVO.",
   "source": {
@@ -271,6 +271,15 @@
             "On"
           ],
           "description": "Invert both right-stick axes (X and Y) used by the camera."
+        },
+        {
+          "id": "add_jp_iso",
+          "label": "Adicionar ISO japonesa (CCS 30fps)",
+          "value": "Press X",
+          "options": [
+            "Press X"
+          ],
+          "description": "Troca apenas as animacoes CCS (ultimate jutsus, 30 fps) pelas da ISO japonesa Narutimate Accel 2, mantendo o restante do jogo PAL (textos, menus e texturas) inalterado. Escolha a ISO japonesa quando pedido; o overlay fica em games/naruto/ntsc_data (~785 MB) e e ativado na proxima inicializacao do jogo. Pode ser refeito a qualquer momento."
         }
       ]
     }

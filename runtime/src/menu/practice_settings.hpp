@@ -4,7 +4,7 @@
 #include "recomp_menu.hpp"
 namespace ps2::menu {
 inline constexpr const char *kMenuTitle = "RECOMP SETTINGS";
-inline constexpr const char *kMenuSubtitle = "Naruto Shippuden: Ultimate Ninja 5 · v0.2";
+inline constexpr const char *kMenuSubtitle = "Naruto Shippuden: Ultimate Ninja 5 · v0.3";
 inline constexpr const char *kMenuFooter = "UP/DOWN Select   LEFT/RIGHT Change   R1/L1 Section   X Apply   A Close";
 inline std::vector<Section> practice_settings_sections() {
     return {
@@ -32,6 +32,7 @@ inline std::vector<Section> practice_settings_sections() {
         }},
         Section{"game", "Game Settings", {
             Item{"invert_camera", "Inverted Camera", {"Off", "On"}, 0, "Invert both right-stick axes (X and Y) used by the camera."},
+            Item{"add_jp_iso", "Adicionar ISO japonesa (CCS 30fps)", {"Press X"}, 0, "Troca apenas as animacoes CCS (ultimate jutsus, 30 fps) pelas da ISO japonesa Narutimate Accel 2, mantendo o restante do jogo PAL (textos, menus e texturas) inalterado. Escolha a ISO japonesa quando pedido; o overlay fica em games/naruto/ntsc_data (~785 MB) e e ativado na proxima inicializacao do jogo. Pode ser refeito a qualquer momento."},
         }},
     };
 }

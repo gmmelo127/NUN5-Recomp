@@ -215,12 +215,12 @@ static void execute_impl(Cpu &c, std::int64_t &budget) {
             break;
         }
         case 0x22: {
-            const std::uint32_t a = r[rs] + static_cast<std::uint32_t>(simm(w)), shift = (3u - (a & 3u)) * 8u;
+            const std::uint32_t a = r[rs] + static_cast<std::uint32_t>(simm(w)), shift = (a & 3u) * 8u;
             const std::uint32_t addr = a & ~3u, p = addr & 0x1FFFFFFFu;
             std::uint32_t mem;
             if (p < kRamWindow) std::memcpy(&mem, g_ram + (p & kIopMask), 4);
             else { c.pc = pc; c.npc = npc; mem = read32(addr); pc = c.pc; npc = c.npc; }
-            r[rt] = (mem << shift) | (shift ? (r[rt] & ((1u << shift) - 1u)) : 0u);
+            r[rt] = (mem << (24u - shift)) | (r[rt] & (0x00FFFFFFu >> shift));
             break;
         }
         case 0x23: r[rt] = ld32_fast(r[rs] + static_cast<std::uint32_t>(simm(w))); break;
@@ -272,7 +272,11 @@ static void execute_impl(Cpu &c, std::int64_t &budget) {
             else { c.pc = pc; c.npc = npc; write32(addr, v); pc = c.pc; npc = c.npc; }
             break;
         }
-        case 0x2B: st32_fast(r[rs] + static_cast<std::uint32_t>(simm(w)), r[rt]); break;
+        case 0x2B: {
+            const std::uint32_t a = r[rs] + static_cast<std::uint32_t>(simm(w));
+            st32_fast(a, r[rt]);
+            break;
+        }
         case 0x2E: {
             const std::uint32_t a = r[rs] + static_cast<std::uint32_t>(simm(w)), shift = (a & 3u) * 8u;
             const std::uint32_t addr = a & ~3u, p = addr & 0x1FFFFFFFu;

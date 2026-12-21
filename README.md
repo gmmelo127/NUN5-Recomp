@@ -10,9 +10,11 @@ Engine é traduzido para C++ e compilado nativamente; o restante do console
 
 ## Versão e documentação
 
-- **Versão publicada: [0.2](https://github.com/gmmelo127/NUN5-Recomp/releases/tag/v0.2)**,
-  com melhorias em desenvolvimento no código (porte Android arm64, correção da
-  velocidade das animações e desempenho acima de 720p).
+- **Versão publicada: [0.3](https://github.com/gmmelo127/NUN5-Recomp/releases/tag/v0.3)**,
+  com porte Android arm64 oficial (APK sem código derivado do jogo, com
+  recompilação no aparelho), patch opcional de animações CCS de 30 fps da ISO
+  japonesa, correção do flash branco ao segurar L2/zoom, velocidade original
+  de 30 fps restaurada e melhorias de áudio, renderização e desempenho.
 - **Guia de instalação (releases, toolchain e código-fonte):**
   [docs/instalacao.md](docs/instalacao.md)
 - **Requisitos por plataforma:** [Linux](docs/linux.md),
@@ -28,16 +30,20 @@ Engine é traduzido para C++ e compilado nativamente; o restante do console
 
 Baixe o pacote da sua plataforma na aba de releases do projeto:
 <https://github.com/gmmelo127/NUN5-Recomp/releases> (versão atual:
-[v0.2](https://github.com/gmmelo127/NUN5-Recomp/releases/tag/v0.2)).
+[v0.3](https://github.com/gmmelo127/NUN5-Recomp/releases/tag/v0.3)).
 Guia comparativo de releases, toolchain e código-fonte:
 [docs/instalacao.md](docs/instalacao.md).
 
-- **Windows 10/11 x64:** execute `naruto5-recomp-setup-0.2-win64.exe` ou
+- **Windows 10/11 x64:** execute `naruto5-recomp-setup-0.3-win64.exe` ou
   extraia o `.7z` e rode `instalar.bat`. O pacote já inclui Zig, Python, SDL2,
   wgpu-native e o backend GSdx.
-- **Linux x86_64:** extraia `naruto5-recomp-toolchain-0.2-linux-x86_64.tar.xz`
+- **Linux x86_64:** extraia `naruto5-recomp-toolchain-0.3-linux-x86_64.tar.xz`
   e rode `./instalar.sh /caminho/Naruto5.iso`; depois `./jogar.sh`.
   Guia completo: [docs/linux.md](docs/linux.md).
+- **Android arm64:** instale `naruto5-recomp-0.3-android-arm64.apk` e adicione
+  a ISO pelo próprio app. O APK não contém código derivado do jogo: a
+  recompilação acontece no aparelho. Guia completo:
+  [docs/android.md](docs/android.md).
 
 Os pacotes não baixam nem distribuem dados do jogo: a build é gerada na sua
 máquina a partir da sua ISO. É necessário um driver Vulkan (Linux/Android) ou
@@ -58,6 +64,13 @@ cd ps2-web-recomp
 ./jogar.sh
 ```
 
+Opcionalmente, adicione a ISO japonesa no setup (`./instalar.sh Naruto5.iso
+--iso-jp "Naruto Shippuden - Narutimate Accel 2 (Japan).iso"`) ou depois pelo
+Recomp Settings no jogo / `./jogar.sh --adicionar-iso-jp <iso>` para trocar
+somente as animações CCS dos ultimate jutsus (30 fps), mantendo o restante do
+jogo PAL original (o jogo não está localizado em pt-BR). Veja
+[docs/linux.md](docs/linux.md).
+
 O instalador compila o recompilador, gera o C++ do jogo em `generated/naruto/`
 e compila `build/native-naruto/ps2run`. O backend GSdx (GPL-3.0) é opcional:
 sem ele o jogo usa o renderer WebGPU interno, mais lento. Veja
@@ -73,25 +86,66 @@ CMake, Git e os submodules; o guia de build, GSdx e diagnóstico está em
 
 ### Android (arm64)
 
-O app Android usa SDL2, apresentação wgpu e o backend GSdx ARM64/Vulkan do
-ARMSX2 como processo auxiliar, com fallback para o renderer WebGPU interno.
-Inclui overlay de performance, botões touch customizáveis e acesso ao Recomp
-Settings pelos controles na tela.
+O app Android usa **GSdx ARM64/Vulkan (ARMSX2)** em um processo separado
+(`:gs`), com apresentação direta na `SurfaceView` — sem WebGPU na apresentação
+— e fallback de software. O runtime MIT não carrega a biblioteca GPL no mesmo
+processo. O app abre na **lista de jogos** (processo principal); sem nenhum
+jogo preparado, mostra o fundo `fundo_app.png` com nuvens `fundo_app_nuvens1..6`
+passando lentamente em posições/velocidades diferentes e o botão **ADICIONAR
+ISO** (sem capa nem nome de jogo). O ícone do app usa `assets/naruto.ico`.
+Selecione a ISO do jogo para prepará-la no aparelho, com barra de progresso e
+tela mantida ligada, na pasta pública **`Documents/NUN Recomp`**. Depois disso
+o card mostra capa, título, engrenagem e **JOGAR**; o jogo roda no processo
+`:game`.
 
-- Build do APK, backend GSdx e instalação dos dados via adb:
-  [docs/android.md](docs/android.md).
-- Comandos resumidos:
+- **Menu Recomp Settings nativo e translúcido**, moderno, responsivo e com
+  rolagem vertical + barra de rolagem, compartilhado entre a lista de jogos e
+  o jogo, aberto na partida pelo ícone translúcido de **3 barras**:
+  - **Gráficos:** resolução interna Automática (classe da tela: 1080p→3x,
+    1440p→4x, 4K→6x) ou manual 1x/2x/3x/4x/6x — presets acima da classe da
+    tela são permitidos e marcados **“acima da tela”** (1080p real na tela
+    2340×1080); proporção `Auto`/`16:9`/`4:3`/`21:9`/`32:9`; filtro;
+    anisotropia; modo 30/60 Retime. Sem queda dinâmica de resolução.
+  - **Controles:** layout **Clássico** ou **Toque na direita** (arraste o dedo
+    na metade direita para a câmera; segurando o analógico esquerdo para cima
+    surge o botão **RUN** que fixa L2 até soltar o analógico); opacidade dos
+    botões; overlay de desempenho **Completo**/**Compacto**; editar posição;
+    **Ativar vibração dos botões** (controle único). Os botões de face mudam a
+    cor do contorno ao pressionar (X azul claro, Triângulo verde claro,
+    Quadrado rosa claro, Bola vermelho claro) em todos os layouts. Durante a
+    edição do layout aparece um botão **✓ OK** que salva os controles.
+  - **Saves:** importar Memory Card/save PS2, salvar estado e carregar estado.
+  - **Sistema:** **Volume do jogo** (barra deslizante 0–100%),
+    **Atualizar aplicativo** (em breve), **Adicionar ISO japonesa (animações
+    CCS)** — altera as animações dos ultimate jutsus mantendo o restante do
+    jogo original e avisa que são necessários ~1,7 GB livres —, **Adicionar ISO
+    do jogo (SLES-55605)** somente enquanto o jogo não está preparado,
+    **Limpar cache do aparelho**, manter tela ligada e **Fechar jogo**. O menu
+    pausa o jogo enquanto está aberto; o **X** fecha o menu. O menu é rolável
+    com inércia, tem letras maiores, barra de rolagem e obedece ao
+    `game_settings.ini` em `Documents/NUN Recomp`.
+- **Dados do jogo:** ficam na pasta pública e visível **`Documents/NUN Recomp`**
+  (`jogo.iso`, `SLES_556.05`, `patches.txt`, `recompiled.txt`, `memcard.ps2`,
+  `states/`, `game_settings.ini`, `recomp.log` e, opcionalmente, `ntsc_data/`
+  gerado localmente a partir da ISO japonesa). O app pede acesso aos arquivos
+  (Android 11+: Acesso a todos os arquivos; Android 10: permissão de
+  armazenamento) para criar e usar a pasta em todas as versões suportadas.
+  Também é possível usar `scripts/android/install_android.sh`/adb em
+  desenvolvimento.
+- Guia completo (arquitetura, build, menu, logs, comparação de desempenho e
+  solução de problemas): [docs/android.md](docs/android.md).
+
+Comandos resumidos de build:
 
 ```bash
-# 1) backend GSdx (opcional se já houver android/app/src/main/jniLibs/arm64-v8a/libgsrunner.so)
+# 1) biblioteca GSdx do serviço :gs (GPL-3.0, processo separado)
 ARMSX2_DIR=/caminho/ARMSX2-master scripts/android/build_android_gsrunner.sh
 
-# 2) APK release
+# 2) APK release (sem libwgpu_native)
 PS2_SDL2_DIR=/caminho/SDL2-2.30.11 \
-PS2_WGPU_DIR=/caminho/wgpu-android \
 scripts/android/build_android.sh
 
-# 3) instalar APK e enviar SLES_556.05 / jogo.iso / patches / memcard
+# 3) instalar APK e enviar dados do jogo via adb
 scripts/android/install_android.sh
 ```
 
@@ -140,12 +194,36 @@ são versionados.
 - **Teclado:** setas = D-pad, `Z/X/A/S` = Cross/Circle/Square/Triangle,
   `Q/W/1/2` = L1/R1/L2/R2, `Enter/Backspace` = Start/Select.
 - **Controle:** gamepads USB/Bluetooth via `SDL_GameController`.
-- **Android:** botões touch na tela; arraste no modo EDITAR; ocultar deixa
-  apenas o ícone translúcido de 3 barras para reabrir. O Recomp Settings abre
-  com Quadrado no Mode Select, Select+Start no Master Mode e pode ser navegado
-  pelos botões touch.
-- **Recomp Settings:** renderer (GSdx/WebGPU), API, resolução, filtro,
-  anisotropia, FPS e Retime; a configuração é salva em `game_settings.ini`.
+- **Android:** botões touch na tela (D-pad em cruz estilo PS2); apenas o ícone
+  translúcido de 3 barras no canto superior direito abre o Recomp Settings. O
+  posicionamento dos controles é editável pelo menu (**Controles → Editar
+  posição dos botões**).
+- **Recomp Settings:** no desktop, renderer/API/resolução/filtro/anisotropia/FPS,
+  Retime e **Game Settings → Adicionar ISO japonesa (CCS 30fps)**; no Android,
+  menu moderno com rolagem suave, deslize horizontal animado entre abas, abas
+  superiores reposicionadas, textos maiores, dicas totalmente visíveis com
+  altura dinâmica, valores centralizados à direita, animações nos botões,
+  volume do jogo, vibração única, layout dos controles, detecção de controle
+  USB/Bluetooth (oculta os controles touch ao conectar; opção **Habilitar
+  controles na tela**) com até **2 controles** (Jogador 1 e Jogador 2),
+  escolha do controle de cada jogador em lista (mostrando o controle usado
+  anteriormente e controles Bluetooth encontrados, inclusive não pareados) e
+  **remapeamento de botões/gatilhos** por jogador (salvo em `[gamepad]` no
+  INI), **navegação do launcher/menus/diálogos pelo controle** e
+  **Select+Start** abrindo o Recomp Settings com o jogo pausado, resolução
+  interna por classe de tela, proporção, filtro,
+  anisotropia, **FPS 30/60/120**, Retime, overlay Completo/Compacto, aba
+  **Saves** (states salvos com miniaturas), aba **Sobre** (versão, feito de fã
+  para fã sem fins lucrativos, uso de IA, autor não-desenvolvedor `gmmelo`,
+  GitHub e atualizador) e aba Sistema com patch CCS opcional da ISO japonesa.
+  O Android roda em **NTSC 30 fps** (`--ntsc`, igual à versão japonesa). Save
+  states são comprimidos com zlib (PC e Android). O app registra FPS
+  baixo/variando, travamentos e crashes em
+  `Documents/NUN Recomp/recomp/diagnostico.log` e mostra um aviso para cada
+  nova falha (o marcador só é consumido ao exibir o popup); na primeira
+  abertura há uma tela de boas-vindas e os diálogos/permissões de
+  armazenamento do Android. A configuração fica em `game_settings.ini` (o app
+  Android lê e grava esse INI) e nas preferências Android.
 
 ## Diagnóstico e problemas comuns
 

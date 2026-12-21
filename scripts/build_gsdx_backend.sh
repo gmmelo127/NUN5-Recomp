@@ -45,6 +45,14 @@ if ! grep -q "invalid update rect" "$SRC/pcsx2/GS/Renderers/DX12/GSTexture12.cpp
     || echo "AVISO: guard D3D12 nao aplicado (arvore antiga); o runtime usara Vulkan acima de 1080p" >&2
 fi
 
+# Linux GS runner parity with the ARMSX2 runner: generic -set overrides and
+# the valid SPU2 output key (Backend=Null) so the GS side never opens audio.
+if ! grep -q 'CHECK_ARG_PARAM("-set")' "$SRC/pcsx2-gsrunner/Main.cpp"; then
+  echo "== aplicando patches/pcsx2-gsrunner-settings.patch"
+  git -C "$SRC" apply "$ROOT/patches/pcsx2-gsrunner-settings.patch" \
+    || die "nao foi possivel aplicar o patch de -set/Backend do GS runner"
+fi
+
 PREFIX_ARGS=()
 if [ -z "${PCSX2_PREFIX:-}" ] && [ -d "$ROOT/build/deps" ]; then
   # Deps built locally by scripts/build_gsdx_deps.sh.
@@ -68,9 +76,15 @@ cmake --build "$BUILD" --target pcsx2-gsrunner -j "$(nproc)"
 
 mkdir -p "$OUT"
 cp "$BUILD/bin/pcsx2-gsrunner" "$OUT/"
+RES_SRC=""
 if [ -d "$BUILD/bin/resources" ] || [ -L "$BUILD/bin/resources" ]; then
+  RES_SRC="$BUILD/bin/resources"
+elif [ -d "$SRC/bin/resources" ]; then
+  RES_SRC="$SRC/bin/resources"
+fi
+if [ -n "$RES_SRC" ]; then
   rm -rf "$OUT/resources"
-  cp -RL "$BUILD/bin/resources" "$OUT/resources"
+  cp -RL "$RES_SRC" "$OUT/resources"
 else
   echo "AVISO: resources/ nao encontrado na build; o backend procura em $OUT/resources"
 fi

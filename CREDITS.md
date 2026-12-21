@@ -31,6 +31,9 @@ são redistribuídas nem copiadas para este repositório.
   copiado e a ferramenta não é redistribuída.
 - **7-Zip** (LGPL-2.1+ com restrição unRAR) — usado como ferramenta externa
   para extrair ISOs/containers.
+- **pycdlib** (LGPL-2.0) — usado apenas como ferramenta externa de
+  desenvolvimento para remontar o ISO9660 do `DATA.CVM` PAL com os streams
+  CCS NTSC-J; não é redistribuído.
 
 ## Outras referências
 

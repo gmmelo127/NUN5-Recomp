@@ -6,7 +6,7 @@ SDL2, wgpu-native e o runner GSdx.
 
 ## 1. Jogar com o pacote pronto
 
-1. Baixe `naruto5-recomp-setup-0.2-win64.exe` ou o `.7z` portátil na aba de
+1. Baixe `naruto5-recomp-setup-0.3-win64.exe` ou o `.7z` portátil na aba de
    releases do projeto: <https://github.com/gmmelo127/NUN5-Recomp/releases>.
 2. Execute o instalador (ou extraia o `.7z` e rode `instalar.bat`).
 3. Escolha a pasta de instalação e a ISO legal do jogo.

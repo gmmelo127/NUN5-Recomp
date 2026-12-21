@@ -1,0 +1,33 @@
+--- a/pcsx2-gsrunner/Main.cpp
++++ b/pcsx2-gsrunner/Main.cpp
+@@ -810,6 +810,21 @@
+ 				s_settings_interface.SetStringValue("EmuCore/GS", kv.substr(0, eq).c_str(), kv.substr(eq + 1).c_str());
+ 				continue;
+ 			}
++			else if (CHECK_ARG_PARAM("-set"))
++			{
++				// Generic settings override: -set <Section/Key>=<value>.
++				const std::string arg(argv[++i]);
++				const std::string::size_type eq = arg.find('=');
++				const std::string::size_type slash = (eq == std::string::npos) ? std::string::npos : arg.rfind('/', eq);
++				if (eq == std::string::npos || slash == std::string::npos || slash == 0 || slash + 1 == eq)
++				{
++					Console.Error("Bad -set '%s' (expected Section/Key=value)", arg.c_str());
++					return false;
++				}
++				s_settings_interface.SetStringValue(arg.substr(0, slash).c_str(),
++					arg.substr(slash + 1, eq - slash - 1).c_str(), arg.substr(eq + 1).c_str());
++				continue;
++			}
+ 			else if (CHECK_ARG_PARAM("-filter"))
+ 			{
+ 				// PCSX2 BiFiltering: 0 nearest, 1 forced bilinear, 2 PS2, 3 forced/sprite.
+@@ -928,7 +943,7 @@
+ 	s_settings_interface.SetBoolValue("InputSources", "XInput", false);
+ 
+ 	// we don't need any sound output
+-	s_settings_interface.SetStringValue("SPU2/Output", "OutputModule", "nullout");
++	s_settings_interface.SetStringValue("SPU2/Output", "Backend", "Null");
+ 
+ 	// none of the bindings are going to resolve to anything
+ 	Pad::ClearPortBindings(s_settings_interface, 0);

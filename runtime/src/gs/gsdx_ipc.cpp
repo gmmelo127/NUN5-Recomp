@@ -2,6 +2,7 @@
 
 #include "ps2/system.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <condition_variable>
@@ -28,6 +29,9 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <dlfcn.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 extern char **environ;
 #elif defined(_WIN32)
 #define PS2_GS_HAVE_GSXD_IPC 1
@@ -46,6 +50,15 @@ namespace {
 
 std::atomic<bool> g_active{false};
 std::atomic<bool> g_tried{false};
+std::atomic<bool> g_direct{false};
+std::atomic<int> g_screen_w{0}, g_screen_h{0}, g_upscale_pref{0};
+void* g_android_window = nullptr;
+int g_android_width = 0, g_android_height = 0;
+std::mutex g_android_surface_mtx;
+using SetSurfaceFn = void (*)(void*, int, int);
+using EmbeddedMainFn = int (*)(int, char**);
+SetSurfaceFn g_set_surface_fn = nullptr;
+std::thread g_embedded_thread;
 // Set when a Windows renderer fails the handshake and we fall back to the next
 // one (D3D12 -> D3D11 -> Vulkan). Empty when the user/environment chose one.
 std::string g_force_renderer;
@@ -167,6 +180,7 @@ constexpr std::uint32_t kCmdEnvReset = 18;
 constexpr std::uint32_t kCmdVertReset = 19;
 constexpr std::uint32_t kCmdEnvDump = 20;
 constexpr std::uint32_t kCmdEnvMask = 21;
+constexpr std::uint32_t kCmdAspect = 22;
 constexpr std::uint32_t kCmdQuit = 0;
 
 bool write_all(IpcPipe fd, const void *data, std::size_t bytes) {
@@ -432,6 +446,127 @@ std::string find_backend() {
     return {};
 }
 
+bool direct_requested() {
+#if defined(__ANDROID__)
+    const char *e = std::getenv("PS2_GS_DIRECT");
+    return e && *e && std::strcmp(e, "0") != 0;
+#else
+    return false;
+#endif
+}
+
+bool service_requested() {
+#if defined(__ANDROID__)
+    const char *m = std::getenv("PS2_GS_MODE");
+    if (m && std::strcmp(m, "service") == 0) return true;
+    if (m && std::strcmp(m, "inprocess") == 0) return false;
+    const char *s = std::getenv("PS2_GS_SERVICE");
+    return s && *s && std::strcmp(s, "0") != 0;
+#else
+    return false;
+#endif
+}
+
+std::string service_socket_path() {
+    if (const char *e = std::getenv("PS2_GS_SERVICE_SOCK"); e && *e) return e;
+    if (const char *internal = std::getenv("PS2_INTERNAL_FILES_DIR"); internal && *internal)
+        return std::string(internal) + "/gs_backend.sock";
+    if (const char *app = std::getenv("PS2_APP_FILES_DIR"); app && *app)
+        return std::string(app) + "/gs_backend.sock";
+    return "/data/local/tmp/gs_backend.sock";
+}
+
+struct ServiceHeader {
+    std::uint32_t magic;
+    std::uint32_t argc;
+    std::uint32_t env_count;
+    std::uint32_t fd_count;
+    std::uint32_t payload_bytes;
+    std::uint32_t reserved[3];
+};
+
+bool send_service_config(const std::string &path, const std::vector<std::string> &args,
+                         const std::vector<std::string> &envs, const int fds[5], std::string &why) {
+    int sock = -1;
+    for (int i = 0; i < 240; ++i) {
+        sock = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        if (sock < 0) { why = std::strerror(errno); return false; }
+        sockaddr_un addr{};
+        addr.sun_family = AF_UNIX;
+        if (path.size() >= sizeof addr.sun_path) {
+            why = "socket path too long";
+            ::close(sock);
+            return false;
+        }
+        std::strncpy(addr.sun_path, path.c_str(), sizeof addr.sun_path - 1);
+        if (::connect(sock, reinterpret_cast<sockaddr *>(&addr), sizeof addr) == 0)
+            break;
+        ::close(sock);
+        sock = -1;
+        if (i == 0) std::fprintf(stderr, "[gsdx] waiting for Android GSdx service %s...\n", path.c_str());
+        ::usleep(25000);
+    }
+    if (sock < 0) {
+        why = "service socket connect failed";
+        return false;
+    }
+    std::vector<std::uint8_t> payload;
+    auto append = [&](const std::string &text) {
+        const std::uint32_t n = static_cast<std::uint32_t>(text.size());
+        const std::size_t at = payload.size();
+        payload.resize(at + 4 + n);
+        std::memcpy(payload.data() + at, &n, 4);
+        if (n) std::memcpy(payload.data() + at + 4, text.data(), n);
+    };
+    for (const std::string &a : args) append(a);
+    for (const std::string &e : envs) append(e);
+    ServiceHeader hdr{0x4E554E35u, static_cast<std::uint32_t>(args.size()),
+                      static_cast<std::uint32_t>(envs.size()), 5u,
+                      static_cast<std::uint32_t>(payload.size()), {0, 0, 0}};
+    iovec iov{&hdr, sizeof hdr};
+    alignas(cmsghdr) char cbuf[CMSG_SPACE(sizeof(int) * 5)]{};
+    msghdr msg{};
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cbuf;
+    msg.msg_controllen = sizeof cbuf;
+    cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
+    cmsg->cmsg_level = SOL_SOCKET;
+    cmsg->cmsg_type = SCM_RIGHTS;
+    cmsg->cmsg_len = CMSG_LEN(sizeof(int) * 5);
+    std::memcpy(CMSG_DATA(cmsg), fds, sizeof(int) * 5);
+    if (::sendmsg(sock, &msg, MSG_NOSIGNAL) != static_cast<ssize_t>(sizeof hdr)) {
+        why = std::strerror(errno);
+        ::close(sock);
+        return false;
+    }
+    std::size_t sent = 0;
+    while (sent < payload.size()) {
+        const ssize_t n = ::write(sock, payload.data() + sent, payload.size() - sent);
+        if (n <= 0) { why = std::strerror(errno); ::close(sock); return false; }
+        sent += static_cast<std::size_t>(n);
+    }
+    ::close(sock);
+    return true;
+}
+
+std::string find_direct_library() {
+    if (const char *env = std::getenv("PS2_GS_DIRECT_LIB")) {
+        if (readable(env)) return env;
+        std::fprintf(stderr, "[gsdx] PS2_GS_DIRECT_LIB=%s not found\n", env);
+    }
+#if defined(__ANDROID__)
+    if (const char *libdir = std::getenv("PS2_NATIVE_LIB_DIR"); libdir && *libdir) {
+        const std::string p = std::string(libdir) + "/libgsrunner_direct.so";
+        if (readable(p)) return p;
+    }
+#endif
+    const std::string dir = exe_dir();
+    for (const std::string &c : {dir + "/libgsrunner_direct.so", dir + "/gsrunner_direct/libgsrunner_direct.so"})
+        if (readable(c)) return c;
+    return {};
+}
+
 std::string find_seed() {
     if (const char *env = std::getenv("PS2_GS_SEED")) return env;
     const std::string dir = exe_dir();
@@ -601,6 +736,45 @@ bool wanted() {
 
 bool active() { return g_active.load(std::memory_order_acquire); }
 
+bool direct_present() { return g_direct.load(std::memory_order_acquire); }
+
+void set_android_surface(void* window, int width, int height) {
+    std::lock_guard lock(g_android_surface_mtx);
+    g_android_window = window;
+    if (width > 0) g_android_width = width;
+    if (height > 0) g_android_height = height;
+    if (width > 0 && height > 0) set_screen_size(width, height);
+    if (g_set_surface_fn)
+        g_set_surface_fn(window, g_android_width, g_android_height);
+}
+
+void set_screen_size(int width, int height) {
+    if (width > 0) g_screen_w.store(width, std::memory_order_relaxed);
+    if (height > 0) g_screen_h.store(height, std::memory_order_relaxed);
+}
+
+int max_upscale_for_screen() {
+    const int w = g_screen_w.load(std::memory_order_relaxed);
+    const int h = g_screen_h.load(std::memory_order_relaxed);
+    if (w < 320 || h < 224) return 0;
+    // PCSX2 native-scale classes: 1080p class = 3x. The menu marks presets
+    // above this class as "acima da tela" but still allows selecting them.
+    const int short_edge = std::min(w, h);
+    if (short_edge >= 2160) return 6;
+    if (short_edge >= 1440) return 4;
+    if (short_edge >= 1080) return 3;
+    if (short_edge >= 720) return 2;
+    return 1;
+}
+
+void set_upscale_preference(int multiplier) {
+    g_upscale_pref.store(multiplier > 0 ? multiplier : 0, std::memory_order_relaxed);
+}
+
+int upscale_preference() {
+    return g_upscale_pref.load(std::memory_order_relaxed);
+}
+
 #ifdef PS2_GS_HAVE_GSXD_IPC
 
 bool start(const Config &cfg) {
@@ -608,10 +782,23 @@ bool start(const Config &cfg) {
     if (g_tried.exchange(true)) return false;
     if (!wanted()) return false;
 
-    const std::string bin = find_backend();
-    if (bin.empty()) {
-        std::fprintf(stderr, "[gsdx] backend binary not found (set PS2_GS_BACKEND_BIN); using software GS\n");
-        return false;
+    const bool service = service_requested();
+    const bool direct = service || direct_requested();
+    std::string bin;
+    if (service) {
+        bin = "gsrunner_service";
+    } else if (direct) {
+        bin = find_direct_library();
+        if (bin.empty()) {
+            std::fprintf(stderr, "[gsdx] direct backend library not found (set PS2_GS_DIRECT_LIB); using software GS\n");
+            return false;
+        }
+    } else {
+        bin = find_backend();
+        if (bin.empty()) {
+            std::fprintf(stderr, "[gsdx] backend binary not found (set PS2_GS_BACKEND_BIN); using software GS\n");
+            return false;
+        }
     }
 
 #if !defined(_WIN32)
@@ -622,12 +809,17 @@ bool start(const Config &cfg) {
 
     const std::string seed = find_seed();
     int upscale = cfg.upscale > 0 ? cfg.upscale : upscale_for(cfg.out_height);
-    // Override for performance tests / low-end GPUs: PS2_GS_UPSCALE=1 renders
-    // at the PS2 native resolution and lets the presenter scale it.
+    // Prefer the explicit menu preference, otherwise the screen-class max.
+    // Explicit preferences > screen max are allowed (marked in the menu).
+    const int max_up = max_upscale_for_screen();
+    const int pref = upscale_preference();
+    if (pref > 0) upscale = pref;
+    else if (max_up > 0) upscale = max_up;
     if (const char *e = std::getenv("PS2_GS_UPSCALE")) {
         const int v = std::atoi(e);
         if (v > 0) upscale = v;
     }
+    upscale = std::clamp(upscale, 1, 8);
     g_upscale = upscale;
     // The presentation size requested per frame carries the aspect (the blit
     // stretches the source into that rectangle), so PCSX2 must simply fill the
@@ -677,6 +869,12 @@ bool start(const Config &cfg) {
     }
     args.push_back("-aniso");
     args.push_back(std::to_string(cfg.aniso));
+    // The GS helper runs a synthetic PCSX2 VM only to host GSdx: it must not
+    // open its own AAudio/Oboe output. The old GSRunner override named a
+    // retired key (OutputModule), so the helper opened a second stream next
+    // to the recomp's own low-latency track in the same MMAP port.
+    args.push_back("-set");
+    args.push_back("SPU2/Output/Backend=Null");
     // This game writes a complete frame to the framebuffer every vblank, so
     // the image is already progressive: GSdx must NOT deinterlace it. Weave
     // mixes lines from the previous field and Blend/Adaptive blur or halve the
@@ -692,6 +890,23 @@ bool start(const Config &cfg) {
     // with OverrideTextureBarriers=-1/1 for experiments.
     args.push_back("-gsopt");
     args.push_back("OverrideTextureBarriers=0");
+    // PCSX2's GameDB entry for SLES-55605 (Naruto Shippuuden: Ultimate Ninja 5)
+    // sets halfPixelOffset=2 (Aligns post effects) and nativeScaling=2 (Fixes
+    // post effects). The synthetic GSRunner host does not load the GameDB, so
+    // without them the upscaled bloom/post-effect pyramid is sampled with the
+    // wrong alignment: the glow composite gets duplicated/displaced and leaves
+    // a ghost halo around dialogue characters. Apply the same fixes for 2x-4x
+    // on desktop and on the Android ARMSX2 backend; the 6x workaround below
+    // keeps its existing upscaled variant. PS2_GS_OPTS is parsed later and can
+    // still override these values.
+    if (upscale < 6) {
+        args.push_back("-gsopt");
+        args.push_back("UserHacks=1");
+        args.push_back("-gsopt");
+        args.push_back("UserHacks_HalfPixelOffset=2");
+        args.push_back("-gsopt");
+        args.push_back("UserHacks_native_scaling=2");
+    }
     // 2160p/6x: PCSX2's upscaled render-target sampling of the large plaza
     // ground target shows a fine horizontal line pattern. Native scaling in
     // the "upscaled" variant removes it without breaking the character
@@ -1044,6 +1259,122 @@ bool start(const Config &cfg) {
         }
     }
 
+    if (service) {
+        // Android Service process: send args, env and IPC fds (SCM_RIGHTS) to
+        // the GPL backend process. The runtime never loads the GSdx library.
+        std::vector<std::string> envs;
+        envs.emplace_back("PS2_GS_DISABLE_PLACEMENT=1");
+        if (g_shm) envs.emplace_back("PS2_GS_SHM_SIZE=" + std::to_string(g_shm_capacity));
+        if (g_gif) envs.emplace_back("PS2_GS_GIF_SIZE=" + std::to_string(kGifRingPage + kGifRingBytes));
+        {
+            const char *internal = std::getenv("PS2_INTERNAL_FILES_DIR");
+            const char *external = std::getenv("PS2_APP_FILES_DIR");
+            const char *base = (internal && *internal) ? internal : ((external && *external) ? external : nullptr);
+            if (base) {
+                const std::string root = std::string(base) + "/armsx2";
+                const std::string data = std::string(base) + "/armsx2_data";
+                envs.emplace_back("PS2_GS_APP_ROOT=" + root);
+                envs.emplace_back("XDG_CONFIG_HOME=" + data);
+                envs.emplace_back("HOME=" + data);
+                envs.emplace_back(std::string("PS2_GS_STATS_PATH=") + base + "/gs_stats.txt");
+            }
+        }
+        if (!g_shm || !g_gif || !map_ok(g_shm_fd) || !map_ok(g_gif_fd)) {
+            std::fprintf(stderr, "[gsdx] shared memory setup failed; cannot start service\n");
+            ::close(in_pipe[0]); ::close(in_pipe[1]);
+            ::close(frame_pipe[0]); ::close(frame_pipe[1]);
+            ::close(ctrl_pipe[0]); ::close(ctrl_pipe[1]);
+            return false;
+        }
+        const int send_fds[5] = {in_pipe[0], frame_pipe[1], ctrl_pipe[1], g_shm_fd, g_gif_fd};
+        std::string why;
+        const std::string sock_path = service_socket_path();
+        if (!send_service_config(sock_path, args, envs, send_fds, why)) {
+            std::fprintf(stderr, "[gsdx] GSdx service handshake failed (%s): %s\n", sock_path.c_str(), why.c_str());
+            ::close(in_pipe[0]); ::close(in_pipe[1]);
+            ::close(frame_pipe[0]); ::close(frame_pipe[1]);
+            ::close(ctrl_pipe[0]); ::close(ctrl_pipe[1]);
+            return false;
+        }
+        ::close(in_pipe[0]);
+        ::close(frame_pipe[1]);
+        ::close(ctrl_pipe[1]);
+        g_cmd_fd = in_pipe[1];
+        g_frame_fd = frame_pipe[0];
+        g_ctrl_fd = ctrl_pipe[0];
+        g_pid = kInvalidProc;
+        g_direct.store(true, std::memory_order_release);
+    } else if (direct) {
+        // In-process library build: the library runs in this same address
+        // space and uses the real file descriptors directly (no dup2/exec).
+        auto set_env_num = [](const char *name, long long value) {
+            ::setenv(name, std::to_string(value).c_str(), 1);
+        };
+        set_env_num("PS2_GS_CMD_FD", in_pipe[0]);
+        set_env_num("PS2_GS_FRAME_FD", frame_pipe[1]);
+        set_env_num("PS2_GS_CTRL_FD", ctrl_pipe[1]);
+        if (g_shm) {
+            set_env_num("PS2_GS_SHM_FD", g_shm_fd);
+            set_env_num("PS2_GS_SHM_SIZE", static_cast<long long>(g_shm_capacity));
+        }
+        if (g_gif) {
+            set_env_num("PS2_GS_GIF_FD", g_gif_fd);
+            set_env_num("PS2_GS_GIF_SIZE", static_cast<long long>(kGifRingPage + kGifRingBytes));
+        }
+        ::setenv("PS2_GS_DISABLE_PLACEMENT", "1", 1);
+        {
+            const char *internal = std::getenv("PS2_INTERNAL_FILES_DIR");
+            const char *external = std::getenv("PS2_APP_FILES_DIR");
+            const char *base = (internal && *internal) ? internal : ((external && *external) ? external : nullptr);
+            if (base) {
+                const std::string root = std::string(base) + "/armsx2";
+                const std::string data = std::string(base) + "/armsx2_data";
+                ::mkdir(root.c_str(), 0770);
+                ::mkdir(data.c_str(), 0770);
+                ::setenv("PS2_GS_APP_ROOT", root.c_str(), 1);
+                ::setenv("XDG_CONFIG_HOME", data.c_str(), 1);
+                ::setenv("HOME", data.c_str(), 1);
+                const std::string stats = std::string(base) + "/gs_stats.txt";
+                ::setenv("PS2_GS_STATS_PATH", stats.c_str(), 1);
+            }
+        }
+        void *lib = ::dlopen(bin.c_str(), RTLD_NOW | RTLD_LOCAL);
+        if (!lib) {
+            std::fprintf(stderr, "[gsdx] dlopen %s failed: %s\n", bin.c_str(), ::dlerror());
+            ::close(in_pipe[0]); ::close(in_pipe[1]);
+            ::close(frame_pipe[0]); ::close(frame_pipe[1]);
+            ::close(ctrl_pipe[0]); ::close(ctrl_pipe[1]);
+            return false;
+        }
+        const auto set_surface = reinterpret_cast<SetSurfaceFn>(::dlsym(lib, "ps2_gsrunner_set_android_surface"));
+        const auto embedded_main = reinterpret_cast<EmbeddedMainFn>(::dlsym(lib, "ps2_gsrunner_embedded_main"));
+        if (!set_surface || !embedded_main) {
+            std::fprintf(stderr, "[gsdx] %s lacks the embedded direct surface entrypoints\n", bin.c_str());
+            ::dlclose(lib);
+            ::close(in_pipe[0]); ::close(in_pipe[1]);
+            ::close(frame_pipe[0]); ::close(frame_pipe[1]);
+            ::close(ctrl_pipe[0]); ::close(ctrl_pipe[1]);
+            return false;
+        }
+        g_set_surface_fn = set_surface;
+        {
+            std::lock_guard lock(g_android_surface_mtx);
+            set_surface(g_android_window, g_android_width, g_android_height);
+        }
+        std::vector<std::string> args_copy = args;
+        g_embedded_thread = std::thread([embedded_main, args_copy = std::move(args_copy)]() mutable {
+            std::vector<char *> av;
+            av.reserve(args_copy.size() + 1);
+            for (std::string &a : args_copy) av.push_back(a.data());
+            av.push_back(nullptr);
+            embedded_main(static_cast<int>(av.size()) - 1, av.data());
+        });
+        g_cmd_fd = in_pipe[1];
+        g_frame_fd = frame_pipe[0];
+        g_ctrl_fd = ctrl_pipe[0];
+        g_pid = kInvalidProc;
+        g_direct.store(true, std::memory_order_release);
+    } else {
     std::vector<std::string> env_storage;
     for (char **e = environ; e && *e; ++e) env_storage.emplace_back(*e);
     // The frame control pipe is dup2()ed to fd 3 in the child, the shared
@@ -1074,6 +1405,7 @@ bool start(const Config &cfg) {
             env_storage.emplace_back("PS2_GS_APP_ROOT=" + root);
             env_storage.emplace_back("XDG_CONFIG_HOME=" + data);
             env_storage.emplace_back("HOME=" + data);
+            env_storage.emplace_back(std::string("PS2_GS_STATS_PATH=") + base + "/gs_stats.txt");
         }
     }
     std::vector<char *> envp;
@@ -1133,11 +1465,13 @@ bool start(const Config &cfg) {
     g_frame_fd = frame_pipe[0];
     g_ctrl_fd = ctrl_pipe[0];
     g_pid = pid;
+    } // !direct
 #endif
 
     g_active.store(true, std::memory_order_release);
-    std::fprintf(stderr, "[gsdx] backend %s (upscale %dx, aspect %s, seed %s)\n", bin.c_str(), upscale, aspect,
-                 seed.empty() ? "<synthetic>" : seed.c_str());
+    std::fprintf(stderr, "[gsdx] backend %s%s (upscale %dx, aspect %s, seed %s)\n", bin.c_str(),
+                 service ? " [separate GSdx service]" : direct ? " [in-process GSdx]" : "",
+                 upscale, aspect, seed.empty() ? "<synthetic>" : seed.c_str());
 
     g_pump = std::thread(pump_loop);
 
@@ -1180,8 +1514,18 @@ void stop() {
         command_locked(kCmdQuit, 0, 0, 0);
         flush_cmds_locked();
     }
-    close_pipe(g_cmd_fd);
-    g_cmd_fd = kInvalidPipe;
+    if (g_direct.load(std::memory_order_acquire)) {
+        // Closing the command pipe makes ServeLoop() finish; wait for the
+        // embedded backend thread before tearing down its shared mappings.
+        close_pipe(g_cmd_fd);
+        g_cmd_fd = kInvalidPipe;
+        if (g_embedded_thread.joinable()) g_embedded_thread.join();
+        g_direct.store(false, std::memory_order_release);
+        g_set_surface_fn = nullptr;
+    } else {
+        close_pipe(g_cmd_fd);
+        g_cmd_fd = kInvalidPipe;
+    }
     {
         std::lock_guard lock(g_pub_mtx);
         // A failed handshake calls stop() and start() again with the next
@@ -1331,6 +1675,16 @@ void set_filter(int filter, int aniso) {
     flush_batch_locked();
     if (!command_locked(kCmdFilter, static_cast<std::uint32_t>(filter), static_cast<std::uint32_t>(aniso), 0))
         disable("write filter");
+}
+
+void set_aspect(int code, float custom_ratio) {
+    std::uint32_t bits = 0;
+    std::memcpy(&bits, &custom_ratio, sizeof bits);
+    if (!g_active.load(std::memory_order_acquire) || !pipe_ok(g_cmd_fd)) return;
+    std::lock_guard lock(g_cmd_mtx);
+    flush_batch_locked();
+    if (!command_locked(kCmdAspect, static_cast<std::uint32_t>(code), bits, 0) || !flush_cmds_locked())
+        disable("write aspect");
 }
 
 bool ring_wait(std::uint64_t need) {
@@ -1653,6 +2007,7 @@ void flush() {}
 void set_upscale(int) {}
 int active_upscale() { return 0; }
 void set_filter(int, int) {}
+void set_aspect(int, float) {}
 void send_priv(std::uint32_t, std::uint64_t) {}
 void send_vsync(bool) {}
 void send_reset() {}
@@ -1668,6 +2023,35 @@ void send_vram(const std::uint8_t *, std::uint32_t) {}
 bool fetch_vram(std::vector<std::uint8_t> &) { return false; }
 
 #endif
+
+GpuStats gpu_stats() {
+    GpuStats out;
+    static const std::string path = [] {
+        const char *internal = std::getenv("PS2_INTERNAL_FILES_DIR");
+        const char *external = std::getenv("PS2_APP_FILES_DIR");
+        const char *base = (internal && *internal) ? internal : ((external && *external) ? external : nullptr);
+        return base ? std::string(base) + "/gs_stats.txt" : std::string();
+    }();
+    if (path.empty()) return out;
+    std::FILE *f = std::fopen(path.c_str(), "rb");
+    if (!f) return out;
+    char line[128];
+    int valid = 0, timer = 0;
+    double usage = 0.0, ms = 0.0;
+    while (std::fgets(line, sizeof line, f)) {
+        std::sscanf(line, "valid=%d", &valid);
+        std::sscanf(line, "gpu_timer=%d", &timer);
+        std::sscanf(line, "gpu_usage=%lf", &usage);
+        std::sscanf(line, "gpu_ms=%lf", &ms);
+    }
+    std::fclose(f);
+    if (valid && timer) {
+        out.valid = true;
+        out.gpu_usage = static_cast<float>(std::clamp(usage, 0.0, 100.0));
+        out.gpu_ms = static_cast<float>(std::max(0.0, ms));
+    }
+    return out;
+}
 
 #ifndef _WIN32
 // Diagnostic: PID of the running GSdx helper (0 when inactive), used by the

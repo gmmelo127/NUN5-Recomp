@@ -33,6 +33,46 @@ struct FolderFile {
 std::vector<FolderFile> g_folder_files;
 bool g_folder = false;
 
+struct OverlayFile {
+    std::uint32_t start;
+    std::uint32_t sectors;
+    std::uint32_t size;
+    std::string path;
+};
+std::vector<OverlayFile> g_overlay_files;
+std::string g_overlay_root;
+std::string upper(std::string s);
+
+void index_overlay() {
+    g_overlay_files.clear();
+    if (g_overlay_root.empty()) return;
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (!fs::is_directory(g_overlay_root, ec)) return;
+    std::vector<std::pair<std::string, std::string>> files;
+    for (fs::recursive_directory_iterator it(g_overlay_root, fs::directory_options::skip_permission_denied, ec), end;
+         it != end; it.increment(ec)) {
+        if (ec) { ec.clear(); continue; }
+        if (!it->is_regular_file(ec)) { ec.clear(); continue; }
+        const fs::path &p = it->path();
+        std::string rel = fs::relative(p, g_overlay_root, ec).generic_string();
+        if (rel.empty() || ec) { ec.clear(); continue; }
+        files.emplace_back(rel, p.string());
+    }
+    std::sort(files.begin(), files.end());
+    std::uint32_t next = 0x10000000u;
+    for (const auto &[rel, path] : files) {
+        const std::uint64_t size = fs::file_size(path, ec);
+        if (ec) { ec.clear(); continue; }
+        const std::uint32_t sectors = static_cast<std::uint32_t>((size + kSector - 1) / kSector);
+        g_overlay_files.push_back(OverlayFile{next, sectors, static_cast<std::uint32_t>(size), path});
+        g_index[upper(rel)] = Entry{next, static_cast<std::uint32_t>(size), false};
+        next += sectors + 0x1000u;
+    }
+    if (!g_overlay_files.empty())
+        std::fprintf(stderr, "[disc] overlay %s: %zu file(s)\n", g_overlay_root.c_str(), g_overlay_files.size());
+}
+
 std::uint32_t u32(const std::uint8_t *p) {
     std::uint32_t v;
     std::memcpy(&v, p, 4);
@@ -80,6 +120,11 @@ void index_layer(std::uint32_t pvd_sector, std::uint32_t base) {
 
 bool open_folder(const std::string &root);
 
+void set_overlay_root(const std::string &root) {
+    g_overlay_root = root;
+    g_overlay_files.clear();
+}
+
 bool open(const std::string &path) {
     std::error_code ec;
     if (std::filesystem::is_directory(path, ec)) return open_folder(path);
@@ -122,6 +167,7 @@ bool open(const std::string &name, std::uint64_t size, Reader reader, Probe prob
             break;
         }
     }
+    index_overlay();
     std::fprintf(stderr, "[disc] %s: %zu files, %llu sectors, layer 1 at %u\n", name.c_str(), g_index.size(),
                  static_cast<unsigned long long>(g_size / kSector), g_layer1);
     return true;
@@ -164,6 +210,7 @@ bool open_folder(const std::string &root) {
         next += sectors;
     }
     g_size = next * kSector;
+    index_overlay();
     std::fprintf(stderr, "[disc] folder %s: %zu files, %llu sectors\n", root.c_str(), g_index.size(),
                  static_cast<unsigned long long>(next));
     return true;
@@ -180,6 +227,34 @@ std::uint64_t read_bytes() { return g_read_bytes; }
 
 bool read(std::uint32_t sector, std::uint32_t count, void *out) {
     const std::size_t want = static_cast<std::size_t>(count) * kSector;
+    if (!g_overlay_files.empty() && count) {
+        bool hit = false;
+        auto *dst = static_cast<std::uint8_t *>(out);
+        for (const OverlayFile &o : g_overlay_files) {
+            const std::uint64_t a = sector, b = static_cast<std::uint64_t>(sector) + count;
+            const std::uint64_t lo = o.start, hi = static_cast<std::uint64_t>(o.start) + o.sectors;
+            if (a >= hi || b <= lo) continue;
+            hit = true;
+            const std::uint64_t s0 = std::max(a, lo), s1 = std::min(b, hi);
+            const std::size_t off = static_cast<std::size_t>(s0 - a) * kSector;
+            const std::size_t bytes = static_cast<std::size_t>(s1 - s0) * kSector;
+            std::memset(dst + off, 0, bytes);
+            if (std::FILE *f = std::fopen(o.path.c_str(), "rb")) {
+                const std::uint64_t foff = (s0 - lo) * kSector;
+                const std::uint64_t fleft = o.size > foff ? o.size - foff : 0;
+                const std::size_t take = static_cast<std::size_t>(std::min<std::uint64_t>(bytes, fleft));
+#if defined(_WIN32)
+                _fseeki64(f, static_cast<long long>(foff), SEEK_SET);
+#else
+                fseeko(f, static_cast<off_t>(foff), SEEK_SET);
+#endif
+                const std::size_t got = std::fread(dst + off, 1, take, f);
+                g_read_bytes += got;
+                std::fclose(f);
+            }
+        }
+        if (hit) return true;
+    }
     if (g_folder) {
         auto *dst = static_cast<std::uint8_t *>(out);
         std::memset(dst, 0, want);
@@ -221,6 +296,11 @@ bool read(std::uint32_t sector, std::uint32_t count, void *out) {
 }
 
 bool ready(std::uint32_t sector, std::uint32_t count) {
+    for (const OverlayFile &o : g_overlay_files) {
+        const std::uint64_t a = sector, b = static_cast<std::uint64_t>(sector) + count;
+        const std::uint64_t lo = o.start, hi = static_cast<std::uint64_t>(o.start) + o.sectors;
+        if (a < hi && b > lo) return true;
+    }
     if (g_folder) return true;
     return !g_probe || g_probe(static_cast<std::uint64_t>(sector) * kSector, static_cast<std::size_t>(count) * kSector);
 }
