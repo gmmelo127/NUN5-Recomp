@@ -1,3 +1,5 @@
+// Bunshin64 — runtime for the project's AArch64 recompiler backend:
+// on-device compilation, executable cache and the EE/R5900 helper ABI.
 #include "a64_runtime.hpp"
 
 #include "a64_abi.hpp"

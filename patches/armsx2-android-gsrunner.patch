@@ -663,12 +663,16 @@
  static void CPUThreadMain(VMBootParameters* params, std::atomic<int>* ret)
  {
  	ret->store(EXIT_FAILURE);
-@@ -2974,6 +3547,24 @@
+@@ -2974,6 +3547,28 @@
  			}
  			while (VMManager::GetState() == VMState::Running)
  				VMManager::Execute();
 +			if (s_serve)
 +			{
++				// Serve mode drives GS outside the VM lifecycle; stop the placement
++				// sampler while the CPU thread sits in ServeLoop() so it cannot
++				// sample slots after VM threads are torn down.
++				ThreadObserver::Stop();
 +				ServeLoop();
 +				// In serve mode the VM already finished its synthetic seed and
 +				// the GS was driven outside the VM lifecycle; the normal
@@ -688,7 +692,7 @@
  			// Before Shutdown: the last rungs are still queued on the GS thread, and
  			// Finish drains them. After teardown there is no local memory to read.
  			GSLadder::Finish();
-@@ -2999,9 +3590,15 @@
+@@ -2999,9 +3594,15 @@
  // is not async-signal-safe — it can assert/log, take mutexes, and WaitGS/WaitVU.
  static std::atomic<bool> s_signal_stop_requested{false};
  
@@ -704,7 +708,7 @@
  	GSRunner::InitializeConsole();
  
  	// Before the VM, and so before either VMManager's thread pinning or -gspin, which is
-@@ -3010,8 +3607,10 @@
+@@ -3010,8 +3611,10 @@
  
  	// Clean SIGINT/SIGTERM → VM stop, so DumpStats() still fires on ^C or SIGTERM during -loop 0.
  	// Defer the actual stop to the CPU thread (see s_signal_stop_requested).
@@ -715,7 +719,7 @@
  
  	if (!GSRunner::InitializeConfig())
  	{
-@@ -3026,6 +3625,23 @@
+@@ -3026,6 +3629,23 @@
  	if (!GSRunner::ParseCommandLineArgs(argc, argv, params))
  		return EXIT_FAILURE;
  
@@ -739,7 +743,7 @@
  	// Emitting a console replay payload needs no VM, no GS device and no window: the
  	// dump already carries the freeze and the packet stream, so this is a transform on
  	// the file. Do it here and leave, before anything expensive is stood up.
-@@ -3081,9 +3697,15 @@
+@@ -3081,9 +3701,15 @@
  	GSRunner::SettingsOverride();
  
  	std::atomic<int> thread_ret;
@@ -755,7 +759,7 @@
  
  	RenderDocCapture::Shutdown();
  	GSRunner::DestroyPlatformWindow();
-@@ -3091,6 +3713,48 @@
+@@ -3091,6 +3717,48 @@
  	return thread_ret.load();
  }
  
@@ -804,7 +808,7 @@
  void Host::PumpMessagesOnCPUThread()
  {
  	// Honor a pending ^C / SIGTERM here, on the CPU thread, where SetState() is
-@@ -3676,6 +4340,36 @@
+@@ -3676,6 +4344,36 @@
  std::optional<WindowInfo> GSRunner::GetPlatformWindowInfo()
  {
  	WindowInfo wi;

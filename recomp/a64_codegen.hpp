@@ -1,8 +1,10 @@
 #pragma once
 
-// ARM64 AOT backend for the recompiler. It consumes the same Translation
-// units as the C++ generator (recomp/codegen.cpp) and emits AArch64 machine
-// code that runs with the runtime's UnitFn ABI (Cpu&, entry, depth).
+// Bunshin64 — ARM64 AArch64 backend for the recompiler. It consumes the same
+// Translation units as the C++ generator (recomp/codegen.cpp) and emits
+// AArch64 machine code that runs with the runtime's UnitFn ABI
+// (Cpu&, entry, depth). The internal a64 filename/prefix is kept for
+// compatibility with existing build scripts and caches.
 
 #include "a64_abi.hpp"
 #include "codegen.hpp"

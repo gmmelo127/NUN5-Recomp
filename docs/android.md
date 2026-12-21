@@ -5,8 +5,10 @@ Ultimate Ninja 5**. O renderer de hardware é o **GSdx ARM64/Vulkan do ARMSX2**,
 executado em um **processo Android separado (`:gs`)** por meio de um `Service`
 JNI. O runtime MIT nunca carrega a biblioteca GPL-3.0 no próprio processo.
 
-Nenhum dado do jogo (ISO, ELF, C++ gerado ou save state) é distribuído: cada
-usuário gera/importa os dados na própria máquina/aparelho.
+Nenhum dado do jogo (ISO, ELF, código gerado ou save state) é distribuído:
+cada usuário gera/importa os dados na própria máquina/aparelho. No Android, a
+recompilação no aparelho é feita pelo **Bunshin64**, o backend AArch64 próprio
+do projeto (`recomp/a64*`, `runtime/src/jit/a64*` e `runtime/src/vu_*a64*`).
 
 ## Arquitetura
 
@@ -115,16 +117,17 @@ já está recompilada no app). O fluxo:
 A tela de progresso (`RecompileProgressView`) é responsiva, mostra fase,
 percentual e tamanho copiado, e **mantém a tela ligada** durante o processo
 (`FLAG_KEEP_SCREEN_ON` + wake lock de tela com timeout de segurança de 30 min).
-O tempo observado no aparelho de referência para uma ISO de 1,8 GB foi de
-aproximadamente 3–4 segundos (cópia + extração + patches).
+Em aparelhos Android recentes, a preparação de uma ISO de 1,8 GB leva poucos
+segundos (cópia + extração + patches).
 
 > Nota técnica: o APK não contém código derivado do jogo. O `libmain.so` traz
-> apenas o recompilador genérico ARM64 + runtime; a partir da ISO/ELF do
-> usuário o app extrai os payloads PRG e executa o recompilador **no próprio
-> aparelho**, gravando o cache em `files/a64cache` (carregado com mmap no
-> processo `:game` em ~80 ms). Se o cache ainda não existir (por exemplo após
-> limpar os dados do app), o launcher recompila automaticamente com barra de
-> progresso. O mesmo recompilador fica no processo do jogo como fallback.
+> apenas o runtime e o **Bunshin64**, o recompilador AArch64 próprio do
+> projeto; a partir da ISO/ELF do usuário o app extrai os payloads PRG e
+> executa o recompilador **no próprio aparelho**, gravando o cache executável
+> em `files/a64cache` (carregado com mmap no processo `:game`). Se o cache
+> ainda não existir (por exemplo após limpar os dados do app), o launcher
+> recompila automaticamente com barra de progresso. O mesmo recompilador fica
+> no processo do jogo como fallback.
 
 ## Patch opcional de animações CCS (ISO japonesa)
 
@@ -555,7 +558,7 @@ export PS2_SDL2_DIR=/caminho/SDL2-2.30.11
 scripts/android/build_android.sh
 ```
 
-Saída: `android/app/build/outputs/apk/release/app-release.apk` (no release
+Saída: `android/app/build/outputs/apk/release/app-release.apk` (na release
 0.3, o APK pronto também é distribuído como
 `naruto5-recomp-0.3-android-arm64.apk`, sem dados nem código derivado do
 jogo).
@@ -608,20 +611,12 @@ importados pelo menu (aba **Sistema**), tanto na lista de jogos quanto em jogo.
   - `PS2_DEBUG_DIR=/caminho` — dumps/CSV de diagnóstico.
   - `PS2_OVERLAY=0` — esconde o texto de desempenho coletado pelo runtime.
 
-### Comparação de desempenho (Service `:gs` vs. mesmo processo)
+### Serviço `:gs` e modo in-process
 
-Medição no aparelho de referência (Samsung SM-S916B, Adreno 740, tela
-2340×1080), mesmo save state (`velocidade_ani_luta.ps2`), 2x, alvo 30 fps:
-
-| Modo | FPS | CPU real | GPU real | RAM jogo (stats) | PSS total |
-| --- | --- | --- | --- | --- | --- |
-| Service `:gs` (padrão) | 29,95 | 51,2% | 47,2% | 395,7 MB | 744 MB (main 252 + `:gs` 492) |
-| In-process | 29,93 | 49,5% | 50,8% | 555,9 MB | 731 MB |
-
-Não houve perda mensurável de FPS no modo com Service separado; a RAM total
-fica próxima e o processo principal permanece com ~252 MB de PSS. O modo
-in-process existe apenas para diagnóstico e não deve ser distribuído, pois
-mistura o código MIT ao backend GPL-3.0 no mesmo processo.
+O padrão é o backend GSdx no processo separado `:gs`, que mantém o FPS do
+renderer e isola o código GPL-3.0 do runtime MIT. O modo `inprocess` existe
+apenas para diagnóstico e não deve ser distribuído, pois mistura o código MIT
+ao backend GPL-3.0 no mesmo processo.
 
 ## 5. Problemas comuns
 

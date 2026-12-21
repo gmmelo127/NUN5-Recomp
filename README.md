@@ -8,13 +8,24 @@ Engine é traduzido para C++ e compilado nativamente; o restante do console
 > **Legal:** este repositório não contém ISO, ELF, código gerado, texturas,
 > áudio ou qualquer outro dado do jogo. Use apenas uma cópia legal da sua ISO.
 
+## Recompilador Bunshin64 (ARM64)
+
+O **Bunshin64** é o backend de recompilação AArch64 próprio deste projeto,
+usado no Android arm64. Ele traduz o código do Emotion Engine (R5900) e os
+microprogramas de VU1/VU0 para instruções ARM64 nativas executadas no próprio
+aparelho; operações complexas chamam helpers do runtime e o código gerado fica
+no cache local (`files/a64cache`), fora do APK e do repositório. Os arquivos
+internos do backend mantêm o prefixo `a64` (`recomp/a64*`,
+`runtime/src/jit/a64*` e `runtime/src/vu_*a64*`).
+
 ## Versão e documentação
 
 - **Versão publicada: [0.3](https://github.com/gmmelo127/NUN5-Recomp/releases/tag/v0.3)**,
-  com porte Android arm64 oficial (APK sem código derivado do jogo, com
-  recompilação no aparelho), patch opcional de animações CCS de 30 fps da ISO
-  japonesa, correção do flash branco ao segurar L2/zoom, velocidade original
-  de 30 fps restaurada e melhorias de áudio, renderização e desempenho.
+  com porte Android arm64 oficial (APK `naruto5-recomp-0.3-android-arm64.apk`
+  sem código derivado do jogo, com recompilação no aparelho pelo Bunshin64),
+  patch opcional de animações CCS de 30 fps da ISO japonesa, correção do flash
+  branco ao segurar L2/zoom, velocidade original de 30 fps restaurada e
+  melhorias de áudio, renderização e desempenho.
 - **Guia de instalação (releases, toolchain e código-fonte):**
   [docs/instalacao.md](docs/instalacao.md)
 - **Requisitos por plataforma:** [Linux](docs/linux.md),
@@ -30,9 +41,9 @@ Engine é traduzido para C++ e compilado nativamente; o restante do console
 
 Baixe o pacote da sua plataforma na aba de releases do projeto:
 <https://github.com/gmmelo127/NUN5-Recomp/releases> (versão atual:
-[v0.3](https://github.com/gmmelo127/NUN5-Recomp/releases/tag/v0.3)).
-Guia comparativo de releases, toolchain e código-fonte:
-[docs/instalacao.md](docs/instalacao.md).
+[v0.3](https://github.com/gmmelo127/NUN5-Recomp/releases/tag/v0.3), para
+Windows, Linux e Android arm64). Guia comparativo de releases, toolchain e
+código-fonte: [docs/instalacao.md](docs/instalacao.md).
 
 - **Windows 10/11 x64:** execute `naruto5-recomp-setup-0.3-win64.exe` ou
   extraia o `.7z` e rode `instalar.bat`. O pacote já inclui Zig, Python, SDL2,
@@ -42,7 +53,7 @@ Guia comparativo de releases, toolchain e código-fonte:
   Guia completo: [docs/linux.md](docs/linux.md).
 - **Android arm64:** instale `naruto5-recomp-0.3-android-arm64.apk` e adicione
   a ISO pelo próprio app. O APK não contém código derivado do jogo: a
-  recompilação acontece no aparelho. Guia completo:
+  recompilação acontece no aparelho pelo Bunshin64. Guia completo:
   [docs/android.md](docs/android.md).
 
 Os pacotes não baixam nem distribuem dados do jogo: a build é gerada na sua
@@ -171,7 +182,7 @@ python3 scripts/serve.py build/web-naruto games/naruto/disc.iso
 ├── host/                 executável nativo, janela SDL e ponte Android/JNI
 ├── menu/                 definição do Recomp Settings
 ├── patches/              patches de código do PCSX2/GSdx e ARMSX2
-├── recomp/               recompilador estático MIPS (eerecomp/vurecomp)
+├── recomp/               recompilador estático MIPS (eerecomp/vurecomp) e backend ARM64 Bunshin64
 ├── runtime/              runtime PS2 (EE, IOP, VU, GS, SPU2, IPU)
 ├── scripts/              pipeline de portabilidade/build
 │   ├── android/          build do APK, GSdx Android e instalação adb

@@ -1721,6 +1721,18 @@ bool ring_start_locked(int path, std::uint32_t bytes) {
         const std::uint64_t rel = w % cap;
         const std::uint64_t pad = (rel + bytes > cap) ? (cap - rel) : 0;
         if (cap - (w - r) < pad + bytes) {
+            // Publish the headers for every ring packet written so far before
+            // blocking for space. flush_ring_locked() only queues them in the
+            // userspace command buffer, and normally the next send_vsync()
+            // writes that buffer to the backend. When one frame streams more
+            // GIF data than the ring holds (scene loads/texture bursts), the
+            // backend never sees those headers and stays idle while this thread
+            // waits in ring_wait() until the timeout permanently disables GSdx.
+            flush_ring_locked();
+            if (!flush_cmds_locked()) {
+                disable("write gif ring header");
+                return false;
+            }
             if (!ring_wait(pad + bytes)) return false;
             continue;
         }

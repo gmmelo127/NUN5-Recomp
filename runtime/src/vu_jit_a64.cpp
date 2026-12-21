@@ -1,3 +1,4 @@
+// Bunshin64 — AArch64 compilation helpers for VU microcode.
 #include "vu_jit_a64.hpp"
 
 #include "vu_jit_web.hpp"

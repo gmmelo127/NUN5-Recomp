@@ -15,7 +15,7 @@ jogo: use sempre uma cópia legal da sua ISO (`SLES-55605`).
 Links diretos da versão publicada:
 
 - Releases: <https://github.com/gmmelo127/NUN5-Recomp/releases>
-- Release 0.3: <https://github.com/gmmelo127/NUN5-Recomp/releases/tag/v0.3>
+- Release 0.3 (Windows, Linux e Android): <https://github.com/gmmelo127/NUN5-Recomp/releases/tag/v0.3>
 
 ## 1. Releases (jogar sem configurar ambiente)
 
@@ -84,7 +84,8 @@ Guia detalhado e problemas comuns: [docs/linux.md](linux.md).
 
 ### Verificar integridade
 
-Na página da release há `SHA256SUMS-0.3`. Para conferir:
+Cada release publica um arquivo `SHA256SUMS-0.x` com todos os seus pacotes.
+Para conferir:
 
 ```bash
 # Linux

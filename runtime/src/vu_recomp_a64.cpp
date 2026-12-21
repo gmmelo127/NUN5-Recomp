@@ -1,4 +1,4 @@
-// Direct VU1 microcode -> AArch64 recompiler.
+// Bunshin64 — direct VU1/VU0 microcode -> AArch64 recompiler.
 //
 // The generated function has the same ABI as the precompiled VU functions:
 //   void fn(Vu0Regs &r, std::uint8_t *mem);
@@ -64,10 +64,13 @@ PS2_VU_INLINE std::uint8_t *qword_ptr(std::uint8_t *mem, std::uint32_t index, st
 }
 // Before a VU1 store reuses a quadword PATH1 has already read from a live
 // XGKICK packet, send that prefix from memory. Store helpers call this with the
-// current FlagPipe cycle.
+// current FlagPipe cycle. VU0 (qmask 255) must never touch the live VU1 kick:
+// with MTVU on, VU0 runs on the EE thread while the VU1 thread is in the middle
+// of a packet, and mutating g_vu1_kick there races with it and reorders/splits
+// the path-1 GIF stream.
 PS2_VU_INLINE std::uint8_t *store_ptr(std::uint8_t *mem, const vuops::FlagPipe *fl,
                                       std::uint32_t index, std::uint32_t qmask) {
-    if (vu::g_vu1_kick.active()) {
+    if (qmask > 255u && vu::g_vu1_kick.active()) {
         const std::uint32_t now = fl ? fl->t : vu::kStartCycle;
         if (const std::uint32_t limit = vu::g_vu1_kick.before_store(index, now)) vu::kick(vu::g_vu1_kick, limit);
     }
@@ -1039,7 +1042,9 @@ private:
             case 0x64: helper = &lo_vf_from_p; lc = Ins::Helper; return true;
             case 0x68: helper = &lo_vi_from_top; lc = Ins::Helper; return true;
             case 0x69: helper = &lo_vi_from_itop; lc = Ins::Helper; return true;
-            case 0x6C: helper = &lo_kick; lc = Ins::Helper; return true;
+            case 0x6C:
+                if (unit_ == 0) { lc = Ins::Noop; return true; } // VU0 has no PATH1 XGKICK
+                helper = &lo_kick; lc = Ins::Helper; return true;
             case 0x7B: lc = Ins::Noop; return true;
             default:
                 if (index >= 0x70u && index <= 0x7Fu) { helper = &lo_efu; lc = Ins::Helper; return true; }

@@ -1,6 +1,6 @@
 #pragma once
 
-// Small ARM64 (AArch64) machine-code emitter used by the on-device /
+// Bunshin64: small ARM64 (AArch64) machine-code emitter used by the on-device
 // recompiler backend. Only the integer/branch/load-store instructions needed
 // by the recompiled code are emitted; FPU/SIMD and other complex guest
 // operations call C++ runtime helpers through a helper table.
