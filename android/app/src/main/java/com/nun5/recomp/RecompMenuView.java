@@ -420,7 +420,7 @@ public class RecompMenuView extends View {
                         host.openSaveStates();
                     }));
             out.add(new Row(TYPE_ACTION, "Importar save do PS2", "Escolher",
-                    "Memory Card PS2 de 8 MB ou save state compatível com o projeto/PCSX2/ARMSX2.", () -> host.importPs2Save()));
+                    "Arquivos .psu/.cbs/.max são inseridos no memcard.ps2 (substituindo o save do mesmo jogo); também aceita imagem de Memory Card PS2 de 8 MB ou save state do projeto.", () -> host.importPs2Save()));
             if (host.isInGame()) {
                 out.add(new Row(TYPE_ACTION, "Salvar estado rápido", "Salvar",
                         "Grava o estado atual em states/naruto.ps2 com miniatura.", () -> {

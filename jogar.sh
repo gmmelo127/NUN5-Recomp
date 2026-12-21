@@ -37,6 +37,20 @@ case "${1:-}" in
     echo "Overlay de animacoes CCS removido (o jogo volta as animacoes PAL)."
     exit 0
     ;;
+  --importar-save|--import-save)
+    shift
+    TOOL="$ROOT/build/native-naruto/ps2save-import"
+    if [ ! -x "$TOOL" ]; then
+      echo "Ferramenta de importacao ausente: $TOOL (rode ./instalar.sh ou compile o alvo ps2save-import)." >&2
+      exit 1
+    fi
+    if [ $# -eq 0 ]; then
+      echo "Uso: $0 --importar-save arquivo.psu|arquivo.cbs|arquivo.max [...]" >&2
+      exit 2
+    fi
+    "$TOOL" --memcard "$ROOT/games/naruto/memcard.ps2" "$@"
+    exit $?
+    ;;
 esac
 
 DISC="${1:-games/naruto/disc.iso}"

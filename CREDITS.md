@@ -41,6 +41,9 @@ são redistribuídas nem copiadas para este repositório.
   `runtime/src/ipu/NOTICE`).
 - **ps2sdk** e documentação pública do PS2 como referência de comportamento
   de hardware/sistema.
+- **mymc** (Ross Ridge, domínio público) e documentação pública dos formatos
+  PSU/MAX/CBS e do sistema de arquivos do Memory Card PS2 como referência para
+  o importador em `runtime/src/ps2save.cpp`.
 
 ## Dados do jogo
 

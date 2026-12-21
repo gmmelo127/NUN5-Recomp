@@ -177,6 +177,18 @@ PipeWire ele usa SDL/PulseAudio (fila de ~18–24 ms). No PC Linux com PipeWire 
 latência gerada→monitor caiu de ~35 ms para ~17–18 ms (com ~2 ms de ALSA);
 `PS2_AUDIO_BACKEND=sdl` força o caminho SDL.
 
+**Saves individuais (.psu/.cbs/.max):** para inserir um save baixado da
+internet no Memory Card do jogo:
+
+```bash
+./jogar.sh --importar-save "/caminho/save.psu"   # .psu, .cbs ou .max
+```
+
+O save é gravado em `games/naruto/memcard.ps2` (o arquivo anterior fica em
+`memcard.ps2.bak`; outros saves são preservados). A ferramenta também pode ser
+chamada diretamente: `build/native-naruto/ps2save-import --memcard
+games/naruto/memcard.ps2 arquivo.max`.
+
 ## 5. Problemas comuns
 
 - **`Build ausente`** — rode `./instalar.sh` primeiro.

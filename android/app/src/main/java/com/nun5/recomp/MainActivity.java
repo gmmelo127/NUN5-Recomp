@@ -721,78 +721,9 @@ public class MainActivity extends SDLActivity implements MenuHost {
             if (uri != null) NtscCcsRunner.confirmAndRun(this, uri, null);
             return;
         }
-        if (requestCode != REQ_IMPORT_PS2_SAVE || resultCode != RESULT_OK || data == null) return;
-        final java.util.ArrayList<Uri> uris = new java.util.ArrayList<>();
-        if (data.getClipData() != null) {
-            for (int i = 0; i < data.getClipData().getItemCount(); ++i)
-                uris.add(data.getClipData().getItemAt(i).getUri());
-        } else if (data.getData() != null) uris.add(data.getData());
-        if (uris.isEmpty()) return;
-        Toast.makeText(this, "Importando save...", Toast.LENGTH_SHORT).show();
-        new Thread(() -> {
-            int cards = 0, states = 0, rejected = 0;
-            File dir = GameStorage.getGameDir(this);
-            if (dir != null) dir.mkdirs();
-            File statesDir = new File(dir, "states");
-            statesDir.mkdirs();
-            for (Uri uri : uris) {
-                String name = "save";
-                long size = -1;
-                Cursor c = null;
-                try {
-                    c = getContentResolver().query(uri, new String[]{OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE}, null, null, null);
-                    if (c != null && c.moveToFirst()) {
-                        int ni = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
-                        int si = c.getColumnIndex(OpenableColumns.SIZE);
-                        if (ni >= 0) name = c.getString(ni);
-                        if (si >= 0 && !c.isNull(si)) size = c.getLong(si);
-                    }
-                } catch (Throwable ignored) {
-                } finally { if (c != null) c.close(); }
-                if (name == null || name.isEmpty()) name = "save";
-                name = new File(name).getName();
-                String lower = name.toLowerCase();
-                File tmp = new File(dir, ".ps2save.import");
-                boolean copied = false;
-                try (InputStream in = getContentResolver().openInputStream(uri);
-                     FileOutputStream out = new FileOutputStream(tmp)) {
-                    if (in == null) throw new IOException("stream");
-                    byte[] buf = new byte[1 << 20];
-                    int n;
-                    long total = 0;
-                    while ((n = in.read(buf)) > 0) { out.write(buf, 0, n); total += n; }
-                    out.getFD().sync();
-                    if (size < 0) size = total;
-                    copied = true;
-                } catch (Throwable ignored) {
-                    tmp.delete();
-                }
-                if (!copied) { ++rejected; continue; }
-                // Standard PS2 Memory Card ~8 MB; project save state ~20+ MB (.ps2).
-                if (size >= 4L * 1024 * 1024 && size <= 16L * 1024 * 1024 && !lower.endsWith(".p2s")) {
-                    File dst = new File(dir, "memcard.ps2");
-                    if (dst.exists()) dst.delete();
-                    if (tmp.renameTo(dst)) ++cards; else { tmp.delete(); ++rejected; }
-                } else if (size >= 20L * 1024 * 1024 && (lower.endsWith(".ps2") || name.isEmpty())) {
-                    File dst = new File(statesDir, "naruto.ps2");
-                    if (dst.exists()) dst.delete();
-                    if (tmp.renameTo(dst)) ++states; else { tmp.delete(); ++rejected; }
-                } else {
-                    tmp.delete();
-                    ++rejected;
-                }
-            }
-            final int fc = cards, fs = states, fr = rejected;
-            runOnUiThread(() -> {
-                String msg;
-                if (fc > 0 && fs > 0) msg = "Memory Card e save state importados";
-                else if (fc > 0) msg = "Memory Card importado. Feche e abra o jogo para usar.";
-                else if (fs > 0) msg = "Save state importado. Use Carregar estado no menu.";
-                else msg = "Arquivo incompatível. Use Memory Card PS2 (8 MB) ou save state do projeto.";
-                if (fr > 0 && (fc + fs) > 0) msg += " (" + fr + " ignorado(s))";
-                Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
-            });
-        }).start();
+        if (requestCode == REQ_IMPORT_PS2_SAVE && resultCode == RESULT_OK && data != null) {
+            Ps2SaveImporter.importResult(this, data);
+        }
     }
 
     private void ensureGsdxResources() {

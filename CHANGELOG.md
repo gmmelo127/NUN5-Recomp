@@ -32,6 +32,12 @@ versão anterior.
   ISO PAL original (o jogo não é localizado em pt-BR).
 - **Save states compactos (PC e Android):** compressão zlib com leitura
   compatível dos estados antigos; no Android, lista de estados com miniaturas.
+- **Importação direta de saves individuais do PS2 (`.psu`, `.cbs`, `.max`) no
+  PC e Android:** os saves são convertidos e inseridos (ou substituem o save
+  do mesmo jogo) no Memory Card do projeto, preservando os demais e criando
+  backup `memcard.ps2.bak`. No Android fica em **Saves → Importar save do
+  PS2**; no PC use `./jogar.sh --importar-save arquivo` ou
+  `ps2save-import --memcard ... arquivo`.
 - **Master Mode / pausa:** menu e dica usam o estado real do jogo, sem
   heurísticas de raster nem aviso desenhado no HUD.
 

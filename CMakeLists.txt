@@ -48,6 +48,18 @@ endif()
 
 find_package(ZLIB REQUIRED)
 
+add_library(ps2savecore STATIC runtime/src/ps2save.cpp)
+target_include_directories(ps2savecore PUBLIC runtime/include)
+target_link_libraries(ps2savecore PUBLIC ZLIB::ZLIB)
+target_compile_options(ps2savecore PRIVATE -Wall -Wextra)
+set_target_properties(ps2savecore PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
+if(NOT EMSCRIPTEN AND NOT ANDROID)
+    add_executable(ps2save-import host/ps2save_import.cpp)
+    target_link_libraries(ps2save-import PRIVATE ps2savecore)
+    target_compile_options(ps2save-import PRIVATE -Wall -Wextra)
+endif()
+
 add_library(ps2runtime STATIC
     runtime/src/memory.cpp
     runtime/src/dispatch.cpp
@@ -265,4 +277,15 @@ if(ANDROID)
         "-Wl,-z,common-page-size=16384"
         "-Wl,-Bsymbolic-functions")
     set_target_properties(main PROPERTIES OUTPUT_NAME "main")
+
+    # Small JNI library with the PS2 save importer (.psu/.cbs/.max); loaded by
+    # the launcher and game processes without loading libmain.so.
+    add_library(ps2save SHARED host/ps2save_jni.cpp)
+    target_link_libraries(ps2save PRIVATE ps2savecore)
+    target_compile_options(ps2save PRIVATE -Wall -Wextra -Wno-unused-parameter)
+    target_link_options(ps2save PRIVATE
+        "-Wl,-z,max-page-size=16384"
+        "-Wl,-z,common-page-size=16384"
+        "-Wl,-Bsymbolic-functions")
+    set_target_properties(ps2save PROPERTIES OUTPUT_NAME "ps2save")
 endif()

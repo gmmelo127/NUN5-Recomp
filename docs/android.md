@@ -403,9 +403,13 @@ não editadas pelo app.
     **Carregar**/**Apagar**; no jogo também permite **Salvar novo estado**
     (arquivo `estado_AAAAMMDD_HHMMSS.ps2`). No launcher o menu é somente para
     visualizar/apagar.
-  - **Importar save do PS2 (Memory Card ou arquivo de save):** seletor SAF de
-    Memory Card PS2 (~8 MB) ou save state compatível (`.ps2`, >= 20 MB), com
-    as mesmas validações e mensagens; disponível no launcher e no jogo.
+  - **Importar save do PS2:** aceita saves individuais **`.psu`** (EMS/
+    uLaunchELF), **`.cbs`** (CodeBreaker) e **`.max`** (Action Replay MAX), que
+    são inseridos no `memcard.ps2` (substituindo o save do mesmo jogo e
+    preservando os demais, com backup `memcard.ps2.bak`), imagem completa de
+    Memory Card PS2 de 8 MiB (8.388.608 bytes crus ou 8.650.752 bytes com ECC)
+    ou save state do projeto (`.ps2`, >= 20 MB). Disponível no launcher e no
+    jogo.
   - **Salvar/Carregar estado rápido:** gravam/lêem `states/naruto.ps2` com
     miniatura quando o jogo está aberto (no launcher aparecem como “Somente
     no jogo”).
@@ -630,5 +634,7 @@ ao backend GPL-3.0 no mesmo processo.
   `Documents/NUN Recomp`.
 - **Importação recusada:** confirme que a ISO é a do Naruto Shippuden: Ultimate
   Ninja 5 (SLES-55605), ISO9660, e que há espaço livre suficiente para a cópia.
-- **Save recusado na importação:** use um Memory Card PS2 (~8 MB) ou um save
-  state do projeto compatível com PCSX2/ARMSX2 (`.ps2`, >= 20 MB).
+- **Save recusado na importação:** use um save individual `.psu`/`.cbs`/`.max`,
+  uma imagem de Memory Card PS2 de 8 MiB (8.388.608 ou 8.650.752 bytes) ou um
+  save state do projeto (`.ps2`, >= 20 MB). Formatos como `.p2s`, `.psv`,
+  `.xps`, `.sps` ou pastas de save extraídas não são aceitos diretamente.

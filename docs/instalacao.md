@@ -97,6 +97,23 @@ sha256sum -c SHA256SUMS-0.3
 Get-FileHash .\naruto5-recomp-setup-0.3-win64.exe -Algorithm SHA256
 ```
 
+### Importar saves individuais do PS2 (PC)
+
+Além da imagem completa de Memory Card, o PC aceita saves `.psu`, `.cbs` e
+`.max`, inserindo-os (ou substituindo o save do mesmo jogo) no `memcard.ps2`:
+
+```bash
+# Linux (a partir da pasta do projeto)
+./jogar.sh --importar-save "/caminho/save.max"
+# ou direto na ferramenta:
+build/native-naruto/ps2save-import --memcard games/naruto/memcard.ps2 "/caminho/save.psu"
+```
+
+No Windows, use a mesma ferramenta compilada com o projeto
+(`build\native-naruto\ps2save-import.exe --memcard games\naruto\memcard.ps2
+"caminho\save.cbs"`). O arquivo original do Memory Card é preservado em
+`memcard.ps2.bak`; saves de outros jogos permanecem no cartão.
+
 ## 2. Toolchain (pacote portátil)
 
 O que chamamos de **toolchain** é o conjunto de ferramentas de build embutido
@@ -196,7 +213,8 @@ ambiente: [docs/android.md](android.md).
   (presets acima da tela são marcados “acima da tela”), proporção de tela
   (`Auto`/`16:9`/`4:3`/`21:9`/`32:9`), filtro, anisotropia, FPS/Retime,
   controles touch, overlay Completo/Compacto, importação de save do PS2
-  (Memory Card ou save state compatível), limpeza de cache do aparelho,
+  (`.psu`/`.cbs`/`.max` no Memory Card, imagem de Memory Card ou save state),
+  limpeza de cache do aparelho,
   salvar/carregar estado e **Fechar jogo** (volta à lista sem fechar o app); o
   jogo pausa enquanto o menu está aberto. No desktop controla
   renderer/API/resolução.

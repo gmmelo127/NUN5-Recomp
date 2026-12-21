@@ -125,7 +125,7 @@ o card mostra capa, título, engrenagem e **JOGAR**; o jogo roda no processo
     cor do contorno ao pressionar (X azul claro, Triângulo verde claro,
     Quadrado rosa claro, Bola vermelho claro) em todos os layouts. Durante a
     edição do layout aparece um botão **✓ OK** que salva os controles.
-  - **Saves:** importar Memory Card/save PS2, salvar estado e carregar estado.
+  - **Saves:** importar saves individuais `.psu`/`.cbs`/`.max` direto no Memory Card, imagem de Memory Card PS2 (8 MB), salvar estado e carregar estado.
   - **Sistema:** **Volume do jogo** (barra deslizante 0–100%),
     **Atualizar aplicativo** (em breve), **Adicionar ISO japonesa (animações
     CCS)** — altera as animações dos ultimate jutsus mantendo o restante do

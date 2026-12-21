@@ -73,6 +73,16 @@ com `scripts/build_win.py` e grava os logs em `games\naruto\`. Para builds
 incrementais, rode apenas o `build_win.py` apontando `--root`, `--generated`,
 `--out`, `--zig`, `--sdl2` e `--wgpu` (veja `scripts/build_win.py --help`).
 
+**Saves individuais (.psu/.cbs/.max):** o projeto inclui a ferramenta
+`ps2save-import`, que insere saves `.psu`, `.cbs` e `.max` no Memory Card
+(`games\naruto\memcard.ps2`, com backup `.bak` e preservando outros saves):
+
+```powershell
+build\native-naruto\ps2save-import.exe --memcard games\naruto\memcard.ps2 "C:\caminho\save.max"
+```
+
+Ela é compilada pelo build CMake do projeto (alvo `ps2save-import`).
+
 ## 3. Recompilar o backend GSdx no Windows
 
 O runner GSdx (`pcsx2-gsrunner.exe`) é um processo separado GPL-3.0. Para
